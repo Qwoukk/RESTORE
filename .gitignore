@@ -1,0 +1,20 @@
+# Секреты и сессия Telegram — никогда не коммитить
+.env
+*.session
+*.session-journal
+
+# Данные
+*.db
+*.db-shm
+*.db-wal
+photos/
+pilot_report.md
+
+# Python и IDE
+__pycache__/
+*.pyc
+.venv/
+venv/
+.idea/
+.vscode/
+.pytest_cache/
