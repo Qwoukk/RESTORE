@@ -3,46 +3,68 @@ Telegram-бот на aiogram v3: диалог регистрации профи�
 (US1.1, US1.2 из бэклога), каталог товаров из каналов и обработка кнопок
 обратной связи (US4.1).
 
-Запуск отдельно для проверки регистрации: python bot.py
+Запуск отдельно для проверки регистрации: python -m refit.telegram.bot
 Совместно со слушателем каналов — через main.py.
 """
+
 import asyncio
+import contextlib
 import logging
+import math
 import os
 import random
 import re
 import socket
+from itertools import count
 from urllib.parse import urlparse
+from weakref import WeakValueDictionary
 
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.client.session.aiohttp import AiohttpSession
-from aiogram.client.telegram import TelegramAPIServer
 from aiogram.client.session.middlewares.base import BaseRequestMiddleware
+from aiogram.client.telegram import TelegramAPIServer
 from aiogram.exceptions import TelegramBadRequest, TelegramNetworkError
 from aiogram.filters import Command, CommandStart
-from aiogram.methods import AnswerCallbackQuery, GetUpdates
-from aiogram.types import ErrorEvent
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
+from aiogram.methods import AnswerCallbackQuery, GetUpdates
 from aiogram.types import (
     BotCommand,
     CallbackQuery,
+    ErrorEvent,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     KeyboardButton,
     LinkPreviewOptions,
     Message,
     ReplyKeyboardMarkup,
+    ReplyKeyboardRemove,
 )
 from dotenv import load_dotenv
 
-import database as db
-import stats
-from brands import display_brand, parse_brands, split_brands
-from extractor import CATEGORY_TITLES, canonical_brand, format_condition, format_measurements, guess_category
-from matching import user_categories
-from fsm_storage import SQLiteStorage
-from sizing import FITS, NO_FIT, RANGES, fit_label, fit_verdict, parse_measurements, profile_sizes_text, user_waist
+from refit import stats
+from refit.catalog.brands import display_brand, parse_brands, split_brands
+from refit.catalog.extractor import (
+    CATEGORY_TITLES,
+    canonical_brand,
+    format_condition,
+    format_measurements,
+    guess_category,
+)
+from refit.catalog.matching import category_selected, user_categories
+from refit.catalog.sections import SUBCATEGORIES, recommendation_score
+from refit.catalog.sizing import (
+    FITS,
+    NO_FIT,
+    RANGES,
+    fit_label,
+    fit_verdict,
+    parse_measurements,
+    profile_sizes_text,
+    user_waist,
+)
+from refit.storage import database as db
+from refit.telegram.fsm_storage import DatabaseStorage
 
 load_dotenv(override=True)
 
@@ -128,17 +150,23 @@ class RetryOnNetworkError(BaseRequestMiddleware):
             except TelegramNetworkError as exc:
                 if attempt == self.attempts:
                     raise
-                logger.warning("Сеть: %s. Повтор %s/%s через %.1f с",
-                               exc, attempt, self.attempts - 1, self.delay * attempt)
+                logger.warning(
+                    "Сеть: %s. Повтор %s/%s через %.1f с",
+                    exc,
+                    attempt,
+                    self.attempts - 1,
+                    self.delay * attempt,
+                )
                 await asyncio.sleep(self.delay * attempt)
 
 
 # ---------- Состояния диалога регистрации ----------
 class Registration(StatesGroup):
     gender = State()
-    age = State()        # S1-01
+    age = State()  # S1-01
     height = State()
     chest = State()
+    waist = State()
     hips = State()
     foot_size = State()
     categories = State()  # S1-02
@@ -147,14 +175,15 @@ class Registration(StatesGroup):
 
 class EditProfile(StatesGroup):
     """Правка одного поля профиля без повторной анкеты (S1-04)."""
-    value = State()       # число или бренды; какое поле — в state data["field"]
+
+    value = State()  # число или бренды; какое поле — в state data["field"]
     categories = State()
 
 
 CATALOG_CATEGORIES = ["top", "bottom", "shoes", "accessories", "other"]
-CATALOG_BATCH_SIZE = 5
+CATALOG_BATCH_SIZE = 3
 
-# user_id -> category -> список уже показанных post_id (чтобы "Ещё 5" показывало новые).
+# user_id -> category -> список уже показанных post_id для кнопки «Ещё».
 # Это кэш в памяти; копия лежит в таблице catalog_seen и переживает перезапуск (S1-15).
 CATALOG_SEEN: dict[int, dict[str, list[int]]] = {}
 
@@ -166,7 +195,8 @@ def seen_list(user_id: int, section: str) -> list[int]:
 
 
 def save_seen(user_id: int, section: str) -> None:
-    db.save_catalog_seen(user_id, section, CATALOG_SEEN.get(user_id, {}).get(section, []))
+    if user_id in CATALOG_SEEN:
+        db.save_catalog_seen(user_id, section, CATALOG_SEEN[user_id].get(section, []))
 
 
 # ---------- Каталог ----------
@@ -185,9 +215,7 @@ def _make_item_name(text: str, brand: str) -> str:
 
     name = re.sub(r"https?://\S+", " ", name)
     name = re.sub(r"[#@]\w+", " ", name)
-    name = re.sub(
-        r"\b(?:size|размер|brand|бренд|price|цена)\b.*", "", name, flags=re.IGNORECASE
-    )
+    name = re.sub(r"\b(?:size|размер|brand|бренд|price|цена)\b.*", "", name, flags=re.IGNORECASE)
     name = re.sub(r"\s+", " ", name).strip(" -:;,.#!/|•")
     if not name:
         name = f"{brand} — товар" if brand != "Товар" else "Товар"
@@ -231,43 +259,151 @@ def build_catalog_item_from_db_row(row: dict, user: dict | None = None) -> dict:
     }
 
 
-def get_catalog_posts_from_db(category: str | None = None, limit: int = 30, user: dict | None = None):
+def get_catalog_posts_from_db(
+    category: str | None = None, limit: int = 30, user: dict | None = None
+):
     rows = db.get_posts(category=category, limit=limit)
     return [build_catalog_item_from_db_row(row, user) for row in rows]
 
 
 # ---------- Фильтры каталога (S1-08) ----------
-# Ключ выдачи: категория (top, bottom, …), "mine" — под мой профиль, "brand:<бренд>" — один бренд
 MINE_KEY = "mine"
+FOR_YOU_KEY = "for-you"
 BRAND_KEY_PREFIX = "brand:"
+FILTER_SCOPES = {"brands": ("b",), "fit": ("p",), "brands-fit": ("b", "p")}
+FILTER_LABELS = {"b": "Учитывать бренды", "p": "Учитывать посадку"}
+FILTER_SCOPE_BY_OPTIONS = {flags: scope for scope, flags in FILTER_SCOPES.items()}
+FILTER_MENU_TEXT = (
+    "Учитывать бренды — показывать товары любимых брендов из профиля.\n"
+    "Учитывать посадку — показывать вещи, которые скорее подойдут по вашим замерам. "
+    "Бот сверяет замеры вещи, а если их нет, берёт размер с бирки.\n"
+    "Цена — показывать товары в заданном диапазоне."
+)
+
+
+class CatalogPrice(StatesGroup):
+    range = State()
+
+
+class Privacy(StatesGroup):
+    confirm = State()
+
+
+_PRICE_SCOPE = re.compile(r"price-([0-9]{1,8})-([0-9]{1,8})-(none|brands-fit|brands|fit)")
+
+
+def price_scope(scope: str) -> tuple[str, tuple[int, int] | None]:
+    match = _PRICE_SCOPE.fullmatch(scope)
+    if match:
+        lo, hi = int(match[1]), int(match[2])
+        if lo <= hi:
+            return match[3], (lo, hi)
+    return scope, None
+
+
+def filter_flags(scope: str) -> tuple[str, ...]:
+    return FILTER_SCOPES.get(price_scope(scope)[0], ())
+
+
+def is_filter_scope(scope: str) -> bool:
+    base, prices = price_scope(scope)
+    return base in FILTER_SCOPES or prices is not None
+
+
+def with_price(scope: str, prices: tuple[int, int] | None) -> str:
+    return f"price-{prices[0]}-{prices[1]}-{scope}" if prices else scope
+
+
+def parse_price_range(text: str) -> tuple[int, int] | None:
+    amount = r"(?:[0-9]{1,8}|[0-9]{1,3}(?:[ \u00a0\u202f][0-9]{3}){1,2})"
+    match = re.fullmatch(
+        rf"(?:от\s+)?({amount})\s*(?:[-–—]|до| +)\s*({amount})\s*₽?", text.strip(), re.IGNORECASE
+    )
+    if match:
+        low, high = (int(re.sub(r"\s+", "", part)) for part in match.groups())
+        if low <= high <= 99_999_999:
+            return low, high
+    return None
+
+
+def catalog_category_parts(key: str | None) -> tuple[str | None, str | None]:
+    if not key:
+        return None, None
+    category, _, child = key.partition("-")
+    if category not in CATALOG_CATEGORIES:
+        return None, None
+    if not child or (child == "all" and category in SUBCATEGORIES):
+        return category, None
+    if child in SUBCATEGORIES.get(category, {}):
+        return category, child
+    return None, None
+
+
+def category_title(key: str) -> str:
+    category, child = catalog_category_parts(key)
+    return SUBCATEGORIES[category][child][0] if child else CATEGORY_TITLES.get(category, key)
+
+
+def catalog_scope_and_category(key: str) -> tuple[str, str | None]:
+    if catalog_category_parts(key)[0]:
+        return "", key
+    scope, _, category = key.rpartition(":")
+    if catalog_category_parts(category)[0] and (
+        scope == MINE_KEY or is_filter_scope(scope) or scope.startswith(BRAND_KEY_PREFIX)
+    ):
+        return scope, category
+    return key, None
 
 
 def catalog_key_title(key: str) -> str:
-    if key == MINE_KEY:
-        return "Под мой профиль"
-    if key.startswith(BRAND_KEY_PREFIX):
-        return display_brand(key[len(BRAND_KEY_PREFIX):])
-    return CATEGORY_TITLES.get(key, key)
+    scope, category = catalog_scope_and_category(key)
+    titles = []
+    if scope == MINE_KEY:
+        titles.append("Под мой профиль")
+    elif scope == FOR_YOU_KEY:
+        titles.append("Для вас")
+    elif is_filter_scope(scope):
+        titles.append("Фильтры каталога")
+    elif scope.startswith(BRAND_KEY_PREFIX):
+        titles.append(display_brand(scope[len(BRAND_KEY_PREFIX) :]))
+    if category:
+        titles.append(category_title(category))
+    return " · ".join(titles) or key
 
 
 def is_valid_catalog_key(key: str) -> bool:
-    return key in CATALOG_CATEGORIES or key == MINE_KEY or (
-        key.startswith(BRAND_KEY_PREFIX) and len(key) > len(BRAND_KEY_PREFIX)
+    scope, category = catalog_scope_and_category(key)
+    return (
+        (not scope and category is not None)
+        or scope in (MINE_KEY, FOR_YOU_KEY)
+        or (is_filter_scope(scope) and category is not None)
+        or (scope.startswith(BRAND_KEY_PREFIX) and len(scope) > len(BRAND_KEY_PREFIX))
     )
 
 
-def get_profile_items(user: dict | None, limit: int = 200) -> list[dict]:
+def get_profile_items(
+    user: dict | None, limit: int = 200, category: str | None = None
+) -> list[dict]:
     """
     «Под мой профиль»: мои бренды и мои категории, без вещей, которые по размеру «скорее не подойдут».
     Сначала идут «скорее подойдёт», потом — без указанного размера.
     """
     if not user:
         return []
-    cats = sorted(user_categories(user))
-    rows = db.get_posts(brands=split_brands(user.get("brands")), categories=cats or None, limit=limit)
+    preferred = user_categories(user)
+    parent, subcategory = catalog_category_parts(category)
+    cats = [parent] if parent else sorted({cat.split("-")[0] for cat in preferred})
+    rows = db.get_posts(
+        brands=split_brands(user.get("brands")),
+        categories=cats or None,
+        subcategory=subcategory,
+        limit=limit,
+    )
     items = []
     for row in rows:
         category = row.get("category") or "other"
+        if not category_selected(preferred, category, row.get("subcategory")):
+            continue
         verdict = fit_verdict(user, row.get("size_label"), category, row.get("measurements"))
         if verdict == NO_FIT:
             continue
@@ -278,15 +414,48 @@ def get_profile_items(user: dict | None, limit: int = 200) -> list[dict]:
 
 
 def get_items_for_key(user_id: int, key: str, user: dict | None = None) -> list[dict]:
-    if key == MINE_KEY:
-        return get_profile_items(user)
-    if key.startswith(BRAND_KEY_PREFIX):
-        rows = db.get_posts(brands=[canonical_brand(key[len(BRAND_KEY_PREFIX):])], limit=100)
+    scope, selector = catalog_scope_and_category(key)
+    category, subcategory = catalog_category_parts(selector)
+    if scope == MINE_KEY:
+        return get_profile_items(user, category=selector)
+    if scope == FOR_YOU_KEY:
+        favorites = db.get_favorites(user_id, limit=25)
+        favorite_ids = db.get_favorite_ids(user_id)
+        rows = [row for row in db.get_posts(limit=200) if row["id"] not in favorite_ids]
+        if favorites:
+            rows.sort(
+                key=lambda row: max(recommendation_score(row, fav) for fav in favorites),
+                reverse=True,
+            )
         return [build_catalog_item_from_db_row(row, user) for row in rows]
-    return get_catalog_posts_from_db(category=key, limit=100, user=user)
+    brands = None
+    flags = filter_flags(scope)
+    if "b" in flags:
+        brands = split_brands((user or {}).get("brands"))
+    if scope.startswith(BRAND_KEY_PREFIX):
+        brands = [canonical_brand(scope[len(BRAND_KEY_PREFIX) :])]
+    rows = db.get_posts(
+        category=category,
+        subcategory=subcategory,
+        brands=brands,
+        price_range=price_scope(scope)[1],
+        limit=200 if is_filter_scope(scope) else 100,
+    )
+    if "p" in flags:
+        rows = [
+            row
+            for row in rows
+            if fit_verdict(
+                user, row.get("size_label"), row.get("category") or "other", row.get("measurements")
+            )
+            == FITS
+        ]
+    return [build_catalog_item_from_db_row(row, user) for row in rows]
 
 
-def get_catalog_batch(user_id: int, category: str, count: int = CATALOG_BATCH_SIZE, user: dict | None = None):
+def get_catalog_batch(
+    user_id: int, category: str, count: int = CATALOG_BATCH_SIZE, user: dict | None = None
+):
     seen = seen_list(user_id, category)
     if user is None:
         user = db.get_user(user_id)
@@ -301,13 +470,15 @@ def get_catalog_batch(user_id: int, category: str, count: int = CATALOG_BATCH_SI
         seen.clear()
         remaining = db_items[:]
 
-    if category == MINE_KEY:
+    if catalog_scope_and_category(category)[0] == MINE_KEY:
         # сначала то, что скорее подойдёт по размеру
         fitting = [i for i in remaining if i.get("fits")]
         other = [i for i in remaining if not i.get("fits")]
         random.shuffle(fitting)
         random.shuffle(other)
         batch = (fitting + other)[:count]
+    elif category == FOR_YOU_KEY:
+        batch = remaining[:count]
     else:
         batch = random.sample(remaining, k=min(count, len(remaining)))
     seen.extend(item["post_id"] for item in batch)
@@ -317,39 +488,161 @@ def get_catalog_batch(user_id: int, category: str, count: int = CATALOG_BATCH_SI
 
 def build_catalog_start_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
-        inline_keyboard=[[InlineKeyboardButton(text="Перейти в каталог", callback_data="catalog:open")]]
-    )
-
-
-def build_catalog_category_keyboard() -> InlineKeyboardMarkup:
-    counts = db.count_posts_by_category()
-
-    def btn(cat: str) -> InlineKeyboardButton:
-        n = counts.get(cat, 0)
-        return InlineKeyboardButton(text=f"{CATEGORY_TITLES[cat]} ({n})", callback_data=f"catalog:cat:{cat}")
-
-    return InlineKeyboardMarkup(
         inline_keyboard=[
-            [btn("top"), btn("bottom"), btn("shoes")],
-            [btn("accessories"), btn("other")],
-            [
-                InlineKeyboardButton(text="🎯 Под мой профиль", callback_data="catalog:mine"),
-                InlineKeyboardButton(text="🏷 По бренду", callback_data="catalog:brands"),
-            ],
+            [InlineKeyboardButton(text="Перейти в каталог", callback_data="catalog:open")]
         ]
     )
+
+
+def build_catalog_mode_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="Для вас", callback_data=f"catalog:more:{FOR_YOU_KEY}")],
+            [InlineKeyboardButton(text="Общий каталог", callback_data="catalog:general")],
+            [InlineKeyboardButton(text="🏷 По бренду", callback_data="catalog:brands")],
+        ]
+    )
+
+
+def build_general_catalog_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="Применить фильтры", callback_data="catalog:filters:none")],
+            [
+                InlineKeyboardButton(
+                    text="Выбрать категорию", callback_data="catalog:categories:none"
+                )
+            ],
+            [InlineKeyboardButton(text="Назад", callback_data="catalog:open")],
+        ]
+    )
+
+
+def filter_menu_text(scope: str) -> str:
+    selected = [FILTER_LABELS[option].lower() for option in filter_flags(scope)]
+    prices = price_scope(scope)[1]
+    if prices:
+        selected.append(f"{prices[0]}–{prices[1]} ₽")
+    text = FILTER_MENU_TEXT
+    if selected:
+        text += f"\n\nВыбрано: {', '.join(selected)}."
+    return text
+
+
+def build_catalog_filter_keyboard(scope: str) -> InlineKeyboardMarkup:
+    base, prices = price_scope(scope)
+    selected = filter_flags(scope)
+    rows = []
+    for option, label in FILTER_LABELS.items():
+        changed = tuple(sorted(set(selected) ^ {option}))
+        target = with_price(FILTER_SCOPE_BY_OPTIONS.get(changed, "none"), prices)
+        text = f"✓ {label}" if option in selected else label
+        rows.append([InlineKeyboardButton(text=text, callback_data=f"catalog:filters:{target}")])
+    price_text = f"✓ Цена: {prices[0]}–{prices[1]} ₽" if prices else "Указать диапазон цен"
+    rows.append([InlineKeyboardButton(text=price_text, callback_data=f"catalog:price:{scope}")])
+    if prices:
+        rows.append(
+            [InlineKeyboardButton(text="Сбросить цену", callback_data=f"catalog:filters:{base}")]
+        )
+    rows.extend(
+        [
+            [
+                InlineKeyboardButton(
+                    text="Готово → выбрать категорию", callback_data=f"catalog:categories:{scope}"
+                )
+            ],
+            [InlineKeyboardButton(text="Назад", callback_data="catalog:general")],
+        ]
+    )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def catalog_category_menu(scope: str) -> str:
+    if scope.startswith(BRAND_KEY_PREFIX):
+        return f"catalog:{scope}"
+    return f"catalog:categories:{scope if is_filter_scope(scope) else 'none'}"
+
+
+def build_catalog_category_keyboard(
+    scope: str = "", user: dict | None = None
+) -> InlineKeyboardMarkup:
+    categories = CATALOG_CATEGORIES
+    counts = {}
+    if scope == MINE_KEY:
+        preferred = user_categories(user or {})
+        parents = {cat.split("-")[0] for cat in preferred}
+        categories = [cat for cat in categories if not parents or cat in parents] or categories
+    elif not is_filter_scope(scope):
+        brand = (
+            canonical_brand(scope[len(BRAND_KEY_PREFIX) :])
+            if scope.startswith(BRAND_KEY_PREFIX)
+            else None
+        )
+        counts = db.count_posts_by_category(brand=brand)
+
+    buttons = []
+    for cat in categories:
+        key = f"{scope}:{cat}" if scope else cat
+        label = CATEGORY_TITLES[cat]
+        if scope != MINE_KEY and not is_filter_scope(scope):
+            label += f" ({counts.get(cat, 0)})"
+        buttons.append(InlineKeyboardButton(text=label, callback_data=f"catalog:cat:{key}"))
+    rows = [buttons[i : i + 2] for i in range(0, len(buttons), 2)]
+    if scope == MINE_KEY or scope.startswith(BRAND_KEY_PREFIX):
+        rows.append(
+            [InlineKeyboardButton(text="Все категории", callback_data=f"catalog:more:{scope}")]
+        )
+    if is_filter_scope(scope):
+        back = f"catalog:filters:{scope}"
+    elif scope.startswith(BRAND_KEY_PREFIX):
+        back = "catalog:brands"
+    else:
+        back = "catalog:general"
+    rows.append([InlineKeyboardButton(text="Назад", callback_data=back)])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def build_catalog_subcategories(scope: str, category: str) -> InlineKeyboardMarkup:
+    prefix = f"{scope}:" if scope else ""
+    rows = [
+        [InlineKeyboardButton(text=title, callback_data=f"catalog:cat:{prefix}{category}-{code}")]
+        for code, (title, _) in SUBCATEGORIES[category].items()
+    ]
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text="Все подкатегории", callback_data=f"catalog:cat:{prefix}{category}-all"
+            )
+        ]
+    )
+    rows.append([InlineKeyboardButton(text="Назад", callback_data=catalog_category_menu(scope))])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+_LONGEST_CATEGORY = max(
+    [
+        *CATALOG_CATEGORIES,
+        *(f"{group}-{key}" for group, children in SUBCATEGORIES.items() for key in children),
+    ],
+    key=len,
+)
 
 
 def build_brand_filter_keyboard(limit: int = 24) -> InlineKeyboardMarkup:
     """Бренды, которые сейчас есть в каталоге, по 3 в ряд, с количеством товаров."""
     buttons = []
+    longest = _LONGEST_CATEGORY
     for brand, n in db.count_posts_by_brand(limit=limit):
-        data = f"catalog:cat:{BRAND_KEY_PREFIX}{brand}"
-        if len(data.encode()) > 64:  # ограничение Telegram на callback_data
+        data = f"catalog:{BRAND_KEY_PREFIX}{brand}"
+        if (
+            len(f"catalog:more:{BRAND_KEY_PREFIX}{brand}:{longest}".encode()) > 64
+        ):  # ограничение Telegram на callback_data
             continue
-        buttons.append(InlineKeyboardButton(text=f"{display_brand(brand)} ({n})", callback_data=data))
-    rows = [buttons[i:i + 3] for i in range(0, len(buttons), 3)]
-    rows.append([InlineKeyboardButton(text="← Категории", callback_data="catalog:open")])
+        buttons.append(
+            InlineKeyboardButton(text=f"{display_brand(brand)} ({n})", callback_data=data)
+        )
+    rows = [buttons[i : i + 3] for i in range(0, len(buttons), 3)]
+    rows.append([InlineKeyboardButton(text="Назад", callback_data="catalog:open")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
@@ -357,8 +650,14 @@ def build_catalog_more_keyboard(category: str) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [
-                InlineKeyboardButton(text=f"Ещё {CATALOG_BATCH_SIZE} товаров", callback_data=f"catalog:more:{category}"),
-                InlineKeyboardButton(text="Другой раздел", callback_data="catalog:open"),
+                InlineKeyboardButton(
+                    text=f"Ещё {CATALOG_BATCH_SIZE} товаров",
+                    callback_data=f"catalog:more:{category}",
+                ),
+                InlineKeyboardButton(
+                    text="Другая категория",
+                    callback_data=catalog_category_menu(catalog_scope_and_category(category)[0]),
+                ),
             ]
         ]
     )
@@ -378,23 +677,34 @@ def build_card_caption(item: dict) -> str:
     )
 
 
-async def send_catalog_card(message: Message, item: dict, is_fav: bool | None = None, user_id: int | None = None,
-                            source: str = "catalog", feedback: str | None = None, with_feedback: bool = False):
+async def send_catalog_card(
+    message: Message,
+    item: dict,
+    is_fav: bool | None = None,
+    user_id: int | None = None,
+    source: str = "catalog",
+    feedback: str | None = None,
+    with_feedback: bool = False,
+):
     """
     Карточка товара. Фото не загружаем и не ждём: сообщение уходит сразу,
     а фото поста Telegram показывает в превью ссылки.
     """
-    if item.get("source_channel") and not db.channel_visible(item["source_channel"]):
+    if item.get("source_channel") and not await db.run(db.channel_visible, item["source_channel"]):
         return
     if is_fav is None:
-        is_fav = bool(user_id) and item.get("post_id") in db.get_favorite_ids(user_id)
-    keyboard = build_item_keyboard(item, is_fav, source=source, feedback=feedback, with_feedback=with_feedback)
+        is_fav = bool(user_id) and item.get("post_id") in await db.run(db.get_favorite_ids, user_id)
+    keyboard = build_item_keyboard(
+        item, is_fav, source=source, feedback=feedback, with_feedback=with_feedback
+    )
     await message.answer(
-        build_card_caption(item), parse_mode="HTML", reply_markup=keyboard,
+        build_card_caption(item),
+        parse_mode="HTML",
+        reply_markup=keyboard,
         link_preview_options=post_preview(item.get("link")),
     )
     if user_id and item.get("post_id"):
-        db.log_event(user_id, "card_view", item["post_id"], source)
+        await db.run(db.log_event, user_id, "card_view", item["post_id"], source)
 
 
 def _escape(value) -> str:
@@ -413,15 +723,17 @@ def _escape(value) -> str:
 # У каждого пользователя есть номер «текущей выдачи»: новая выдача или выход
 # из каталога увеличивают его, и старая выдача видит, что она устарела.
 CATALOG_GEN: dict[int, int] = {}
+_catalog_locks: WeakValueDictionary[int, asyncio.Lock] = WeakValueDictionary()
+_CATALOG_GENERATIONS = count(1)
 
 
 def start_catalog_session(user_id: int) -> int:
-    CATALOG_GEN[user_id] = CATALOG_GEN.get(user_id, 0) + 1
+    CATALOG_GEN[user_id] = next(_CATALOG_GENERATIONS)
     return CATALOG_GEN[user_id]
 
 
 def stop_catalog(user_id: int) -> None:
-    CATALOG_GEN[user_id] = CATALOG_GEN.get(user_id, 0) + 1
+    CATALOG_GEN[user_id] = next(_CATALOG_GENERATIONS)
 
 
 def catalog_session_active(user_id: int, gen: int) -> bool:
@@ -442,31 +754,95 @@ async def stop_catalog_middleware(handler, event, data):
     return await handler(event, data)
 
 
+def _catalog_lock(user_id: int) -> asyncio.Lock:
+    lock = _catalog_locks.get(user_id)
+    if lock is None:
+        lock = asyncio.Lock()
+        _catalog_locks[user_id] = lock
+    return lock
+
+
 async def show_catalog_batch(callback: CallbackQuery, category: str):
     user_id = callback.from_user.id
     gen = start_catalog_session(user_id)
-    user = db.get_user(user_id)
-    if category == MINE_KEY and not (user and user.get("brands")):
+    async with _catalog_lock(user_id):
+        if catalog_session_active(user_id, gen):
+            await _show_catalog_batch(callback, category, user_id, gen)
+
+
+async def _show_catalog_batch(callback: CallbackQuery, category: str, user_id: int, gen: int):
+    user = await db.run(db.get_user, user_id)
+    if not catalog_session_active(user_id, gen):
+        return
+    scope, _ = catalog_scope_and_category(category)
+    flags = filter_flags(scope)
+    missing = []
+    if "b" in flags and not split_brands((user or {}).get("brands")):
+        missing.append("любимые бренды")
+    if "p" in flags and not any(
+        (user or {}).get(field) for field in ("chest_cm", "hips_cm", "waist_cm", "foot_size")
+    ):
+        missing.append("замеры")
+    if missing:
         await callback.message.answer(
-            "Чтобы подбирать вещи под вас, заполните профиль: замеры и любимые бренды.",
-            reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
-                InlineKeyboardButton(text="✏️ Заполнить профиль", callback_data="profile:restart")
-            ]]),
+            f"Для выбранных фильтров добавьте в профиль: {', '.join(missing)}.",
+            reply_markup=InlineKeyboardMarkup(
+                inline_keyboard=[
+                    [InlineKeyboardButton(text="Открыть профиль", callback_data="profile:show")],
+                    [
+                        InlineKeyboardButton(
+                            text="Изменить фильтры", callback_data=f"catalog:filters:{scope}"
+                        )
+                    ],
+                ]
+            ),
         )
         return
-    items = get_catalog_batch(user_id, category, user=user)
+    if scope == MINE_KEY and not (user and user.get("brands")):
+        await callback.message.answer(
+            "Чтобы подбирать вещи под вас, заполните профиль: замеры и любимые бренды.",
+            reply_markup=InlineKeyboardMarkup(
+                inline_keyboard=[
+                    [
+                        InlineKeyboardButton(
+                            text="✏️ Заполнить профиль", callback_data="profile:restart"
+                        )
+                    ]
+                ]
+            ),
+        )
+        return
+    items = await db.run(get_catalog_batch, user_id, category, user=user)
     if not items:
-        if category == MINE_KEY:
-            text = ("Под ваш профиль (бренды, категории и размер) сейчас ничего нет. "
-                    "Пришлю уведомление, как только появится. Можно добавить брендов в профиле.")
+        if not catalog_session_active(user_id, gen):
+            return
+        if scope == MINE_KEY:
+            text = (
+                "Под ваш профиль (бренды, категории и размер) сейчас ничего нет. "
+                "Пришлю уведомление, как только появится. Можно добавить брендов в профиле."
+            )
+        elif scope == FOR_YOU_KEY:
+            text = "Пока нет новых товаров для вашей ленты."
+        elif is_filter_scope(scope):
+            text = "В этой категории пока нет товаров по выбранным фильтрам."
         else:
-            text = (f"В разделе «{catalog_key_title(category)}» пока нет товаров из каналов.\n"
-                    "Если бот запущен только что — подождите минуту, пока загрузятся последние посты.")
-        await callback.message.answer(text, reply_markup=build_catalog_category_keyboard())
+            text = (
+                f"В разделе «{catalog_key_title(category)}» пока нет товаров из каналов.\n"
+                "Если бот запущен только что — подождите минуту, пока загрузятся последние посты."
+            )
+        await callback.message.answer(
+            text,
+            reply_markup=(
+                build_catalog_mode_keyboard()
+                if scope == FOR_YOU_KEY
+                else await db.run(build_catalog_category_keyboard, scope, user)
+            ),
+        )
         return
 
-    favorite_ids = db.get_favorite_ids(user_id)
+    favorite_ids = await db.run(db.get_favorite_ids, user_id)
     for index, item in enumerate(items):
+        available = await db.run(db.post_is_available, item["post_id"])
         if not catalog_session_active(user_id, gen):
             # пользователь ушёл из каталога — не досылаем, а неотправленные
             # карточки не считаем просмотренными, чтобы они попали в следующую выдачу
@@ -474,12 +850,21 @@ async def show_catalog_batch(callback: CallbackQuery, category: str):
             for skipped in items[index:]:
                 if skipped["post_id"] in seen:
                     seen.remove(skipped["post_id"])
-            save_seen(user_id, category)
-            logger.info("Выдача каталога для %s остановлена: пользователь ушёл из каталога", user_id)
+            await db.run(save_seen, user_id, category)
+            logger.info(
+                "Выдача каталога для %s остановлена: пользователь ушёл из каталога", user_id
+            )
             return
+        if not available:
+            continue
         try:
-            await send_catalog_card(callback.message, item, is_fav=item["post_id"] in favorite_ids,
-                                    user_id=user_id, source="catalog")
+            await send_catalog_card(
+                callback.message,
+                item,
+                is_fav=item["post_id"] in favorite_ids,
+                user_id=user_id,
+                source="catalog",
+            )
         except Exception as exc:
             logger.warning("Не удалось отправить карточку %s: %s", item.get("post_id"), exc)
     if not catalog_session_active(user_id, gen):
@@ -505,12 +890,20 @@ MAIN_MENU = ReplyKeyboardMarkup(
     input_field_placeholder="Выберите раздел",
 )
 
+WELCOME_TEXT = (
+    "Reconsul собирает объявления о ресейл-одежде из Telegram-каналов. "
+    "Заполните анкету, чтобы находить вещи по своим замерам, брендам и бюджету. "
+    "Сохраняйте понравившиеся объявления в избранное — на их основе появятся рекомендации. "
+    "А если вы продавец, здесь можно подать заявку на подключение своего канала."
+)
+
 BOT_COMMANDS = [
     BotCommand(command="seller", description="Кабинет продавца"),
     BotCommand(command="buyer", description="Меню покупателя"),
     BotCommand(command="catalog", description="Каталог"),
     BotCommand(command="favorites", description="Избранное"),
     BotCommand(command="profile", description="Профиль"),
+    BotCommand(command="delete_data", description="Удалить мои данные"),
     BotCommand(command="notify", description="Уведомления: вкл/выкл и лимит"),
     BotCommand(command="start", description="Начать / заполнить профиль"),
 ]
@@ -529,14 +922,21 @@ SOURCE_BY_CODE = {v: k for k, v in SOURCE_CODES.items()}
 def build_feedback_row(post_id: int, selected: str | None = None) -> list[InlineKeyboardButton]:
     """«Подошло / Мало / Велико»; выбранный вариант отмечен галочкой (S1-10)."""
     return [
-        InlineKeyboardButton(text=("✅ " if code == selected else "") + title,
-                             callback_data=f"feedback:{post_id}:{code}")
+        InlineKeyboardButton(
+            text=("✅ " if code == selected else "") + title,
+            callback_data=f"feedback:{post_id}:{code}",
+        )
         for code, title in FEEDBACK_OPTIONS
     ]
 
 
-def build_item_keyboard(item: dict, is_fav: bool, source: str = "catalog", feedback: str | None = None,
-                        with_feedback: bool = False) -> InlineKeyboardMarkup:
+def build_item_keyboard(
+    item: dict,
+    is_fav: bool,
+    source: str = "catalog",
+    feedback: str | None = None,
+    with_feedback: bool = False,
+) -> InlineKeyboardMarkup:
     """
     Кнопки под карточкой: избранное и «К продавцу». «К продавцу» — кнопка бота, а не прямая
     ссылка: так переход попадает в статистику (S1-14), а бот сразу присылает ссылку на пост.
@@ -550,15 +950,18 @@ def build_item_keyboard(item: dict, is_fav: bool, source: str = "catalog", feedb
     rows = [[fav_button]]
     link = item.get("link") or ""
     if link.startswith("https://t.me/") and link != "https://t.me/":
-        rows[0].append(InlineKeyboardButton(
-            text="🛒 К продавцу", callback_data=f"go:{post_id}:{SOURCE_CODES.get(source, 'c')}"))
+        rows[0].append(
+            InlineKeyboardButton(
+                text="🛒 К продавцу", callback_data=f"go:{post_id}:{SOURCE_CODES.get(source, 'c')}"
+            )
+        )
     if with_feedback or feedback:
         rows.append(build_feedback_row(post_id, feedback))
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 async def show_favorites(message: Message, user_id: int, offset: int = 0):
-    total = db.count_favorites(user_id)
+    total = await db.run(db.count_favorites, user_id)
     if total == 0:
         await message.answer(
             "В избранном пока пусто. Нажмите «⭐ В избранное» под понравившимся товаром в каталоге.",
@@ -566,9 +969,9 @@ async def show_favorites(message: Message, user_id: int, offset: int = 0):
         )
         return
 
-    rows = db.get_favorites(user_id, limit=FAVORITES_PAGE_SIZE, offset=offset)
-    user = db.get_user(user_id)
-    feedback = db.get_feedback_map(user_id, [r["id"] for r in rows])
+    rows = await db.run(db.get_favorites, user_id, limit=FAVORITES_PAGE_SIZE, offset=offset)
+    user = await db.run(db.get_user, user_id)
+    feedback = await db.run(db.get_feedback_map, user_id, [r["id"] for r in rows])
     if offset == 0:
         await message.answer(f"⭐ Избранное: {total}", reply_markup=MAIN_MENU)
     for row in rows:
@@ -579,18 +982,33 @@ async def show_favorites(message: Message, user_id: int, offset: int = 0):
         elif status == "deleted":
             item["status_note"] = "❌ Пост удалён из канала"
         try:
-            await send_catalog_card(message, item, is_fav=True, user_id=user_id, source="favorites",
-                                    feedback=feedback.get(row["id"]), with_feedback=True)
+            await send_catalog_card(
+                message,
+                item,
+                is_fav=True,
+                user_id=user_id,
+                source="favorites",
+                feedback=feedback.get(row["id"]),
+                with_feedback=True,
+            )
         except Exception as exc:
-            logger.warning("Не удалось отправить карточку избранного %s: %s", item.get("post_id"), exc)
+            logger.warning(
+                "Не удалось отправить карточку избранного %s: %s", item.get("post_id"), exc
+            )
 
     next_offset = offset + FAVORITES_PAGE_SIZE
     if next_offset < total:
         await message.answer(
             f"Показано {next_offset} из {total}",
-            reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
-                InlineKeyboardButton(text="Показать ещё", callback_data=f"favlist:{next_offset}")
-            ]]),
+            reply_markup=InlineKeyboardMarkup(
+                inline_keyboard=[
+                    [
+                        InlineKeyboardButton(
+                            text="Показать ещё", callback_data=f"favlist:{next_offset}"
+                        )
+                    ]
+                ]
+            ),
         )
 
 
@@ -603,14 +1021,19 @@ NUMBER_FIELDS = {
     "height_cm": ("Рост", "см", "168", "Рост в см? (например, 168)"),
     "chest_cm": ("Обхват груди", "см", "88", "Обхват груди в см? (например, 88)"),
     "hips_cm": ("Обхват бёдер", "см", "96", "Обхват бёдер в см? (например, 96)"),
-    "waist_cm": ("Обхват талии", "см", "72", "Обхват талии в см? (например, 72) — нужен для подбора брюк по замерам"),
+    "waist_cm": (
+        "Обхват талии",
+        "см",
+        "72",
+        "Обхват талии в см? (например, 72) — нужен для подбора брюк по замерам",
+    ),
     "foot_size": ("Размер ноги", "", "38", "Размер ноги, RU (например, 38 или 37,5)?"),
 }
 
 
 def format_categories(stored: str | None) -> str:
     cats = [c for c in (stored or "").split(",") if c.strip()]
-    return ", ".join(CATEGORY_TITLES.get(c.strip(), c) for c in cats) if cats else "все"
+    return ", ".join(category_title(c.strip()) for c in cats) if cats else "все"
 
 
 def format_brands(stored: str | None) -> str:
@@ -653,38 +1076,57 @@ def build_profile_text(user: dict, favorites: int = 0) -> str:
 
 def build_profile_edit_keyboard() -> InlineKeyboardMarkup:
     """Кнопка на каждое поле профиля (S1-04)."""
+
     def b(text, field):
         return InlineKeyboardButton(text=text, callback_data=f"pedit:{field}")
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [b("Пол", "gender"), b("Возраст", "age"), b("Рост", "height_cm")],
-        [b("Грудь", "chest_cm"), b("Талия", "waist_cm"), b("Бёдра", "hips_cm")],
-        [b("Нога", "foot_size"), b("Категории", "categories"), b("Бренды", "brands")],
-        [InlineKeyboardButton(text="🔄 Заполнить заново", callback_data="profile:restart"),
-         InlineKeyboardButton(text="← Профиль", callback_data="profile:show")],
-    ])
+
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [b("Пол", "gender"), b("Возраст", "age"), b("Рост", "height_cm")],
+            [b("Грудь", "chest_cm"), b("Талия", "waist_cm"), b("Бёдра", "hips_cm")],
+            [b("Нога", "foot_size"), b("Категории", "categories"), b("Бренды", "brands")],
+            [
+                InlineKeyboardButton(text="🔄 Заполнить заново", callback_data="profile:restart"),
+                InlineKeyboardButton(text="← Профиль", callback_data="profile:show"),
+            ],
+            [InlineKeyboardButton(text="Удалить мои данные", callback_data="privacy:open")],
+        ]
+    )
 
 
 async def show_profile(message: Message, user_id: int):
-    user = db.get_user(user_id)
+    user = await db.run(db.get_user, user_id)
     seller_button = InlineKeyboardButton(text="Кабинет продавца", callback_data="s3:home")
     if not user or not user.get("brands"):
         await message.answer(
             "Профиль ещё не заполнен.",
-            reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-                [InlineKeyboardButton(text="✏️ Заполнить профиль", callback_data="profile:restart")],
-                [seller_button],
-            ]),
+            reply_markup=InlineKeyboardMarkup(
+                inline_keyboard=[
+                    [
+                        InlineKeyboardButton(
+                            text="✏️ Заполнить профиль", callback_data="profile:restart"
+                        )
+                    ],
+                    [seller_button],
+                ]
+            ),
         )
         return
     await message.answer(
-        build_profile_text(user, db.count_favorites(user_id)),
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text="✏️ Изменить профиль", callback_data="profile:edit"),
-             InlineKeyboardButton(text="🔔 Уведомления", callback_data="notify:show")],
-            [InlineKeyboardButton(text="⭐ Избранное", callback_data="favlist:0"),
-             InlineKeyboardButton(text="🛍 Каталог", callback_data="catalog:open")],
-            [seller_button],
-        ]),
+        build_profile_text(user, await db.run(db.count_favorites, user_id)),
+        reply_markup=InlineKeyboardMarkup(
+            inline_keyboard=[
+                [
+                    InlineKeyboardButton(text="✏️ Изменить профиль", callback_data="profile:edit"),
+                    InlineKeyboardButton(text="🔔 Уведомления", callback_data="notify:show"),
+                ],
+                [
+                    InlineKeyboardButton(text="⭐ Избранное", callback_data="favlist:0"),
+                    InlineKeyboardButton(text="🛍 Каталог", callback_data="catalog:open"),
+                ],
+                [seller_button],
+            ]
+        ),
     )
 
 
@@ -698,7 +1140,7 @@ async def start_registration(message: Message, state: FSMContext):
 @menu_router.message(Command("catalog"))
 async def menu_catalog(message: Message, state: FSMContext):
     await state.clear()
-    await message.answer("Выбери категорию:", reply_markup=build_catalog_category_keyboard())
+    await message.answer("Выберите режим каталога.", reply_markup=build_catalog_mode_keyboard())
 
 
 @menu_router.message(F.text == BTN_PROFILE)
@@ -715,6 +1157,55 @@ async def menu_favorites(message: Message, state: FSMContext):
     await show_favorites(message, message.from_user.id)
 
 
+async def ask_to_delete_data(message: Message, state: FSMContext):
+    await state.set_state(Privacy.confirm)
+    await message.answer(
+        "Удалить вашу анкету, избранное, историю действий и данные продавца? "
+        "Подключённые через ваши заявки каналы будут отключены. Данные в боте восстановить нельзя.",
+        reply_markup=InlineKeyboardMarkup(
+            inline_keyboard=[
+                [
+                    InlineKeyboardButton(text="Удалить данные", callback_data="privacy:confirm"),
+                    InlineKeyboardButton(text="Отмена", callback_data="privacy:cancel"),
+                ]
+            ]
+        ),
+    )
+
+
+@menu_router.message(Command("delete_data"), F.chat.type == "private")
+async def delete_data_command(message: Message, state: FSMContext):
+    await ask_to_delete_data(message, state)
+
+
+@menu_router.callback_query(F.data == "privacy:open")
+async def delete_data_button(callback: CallbackQuery, state: FSMContext):
+    await safe_answer(callback)
+    if callback.message.chat.type == "private":
+        await ask_to_delete_data(callback.message, state)
+
+
+@menu_router.callback_query(F.data.in_({"privacy:confirm", "privacy:cancel"}))
+async def confirm_delete_data(callback: CallbackQuery, state: FSMContext):
+    if callback.message.chat.type != "private" or await state.get_state() != Privacy.confirm.state:
+        await safe_answer(callback, "Подтверждение уже не действует.", show_alert=True)
+        return
+    await safe_answer(callback)
+    if callback.data == "privacy:cancel":
+        await state.clear()
+        await callback.message.edit_text("Удаление отменено.")
+        return
+    user_id = callback.from_user.id
+    async with _catalog_lock(user_id):
+        await db.run(db.delete_user_data, user_id)
+        CATALOG_SEEN.pop(user_id, None)
+        CATALOG_GEN.pop(user_id, None)
+    await callback.message.answer(
+        "Ваши данные в боте удалены. Чтобы снова начать пользоваться ботом, отправьте /start.",
+        reply_markup=ReplyKeyboardRemove(),
+    )
+
+
 @menu_router.callback_query(F.data.startswith("fav:"))
 async def toggle_favorite(callback: CallbackQuery):
     try:
@@ -724,29 +1215,41 @@ async def toggle_favorite(callback: CallbackQuery):
         await safe_answer(callback)
         return
 
-    post = db.get_post(post_id, visible_only=True)
+    post = await db.run(db.get_post, post_id, visible_only=True)
     if post is None:
         await safe_answer(callback, "Товар не найден", show_alert=True)
         return
 
     user_id = callback.from_user.id
     if action == "add":
-        db.add_favorite(user_id, post_id)
-        db.log_event(user_id, "fav_add", post_id)
+        await db.run(db.add_favorite, user_id, post_id)
+        await db.run(db.log_event, user_id, "fav_add", post_id)
         await safe_answer(callback, "Добавлено в избранное ⭐")
     else:
-        db.remove_favorite(user_id, post_id)
+        await db.run(db.remove_favorite, user_id, post_id)
         await safe_answer(callback, "Убрано из избранного")
 
     # Перерисовываем кнопку под карточкой (кнопки обратной связи в уведомлениях сохраняем)
     item = build_catalog_item_from_db_row(post)
     is_fav = action == "add"
     try:
-        old_rows = callback.message.reply_markup.inline_keyboard if callback.message.reply_markup else []
-        extra_rows = [row for row in old_rows if not any((b.callback_data or "").startswith("fav:") for b in row)]
-        source = next((SOURCE_BY_CODE.get(b.callback_data.split(":")[2], "catalog")
-                       for row in old_rows for b in row
-                       if (b.callback_data or "").startswith("go:") and b.callback_data.count(":") == 2), "catalog")
+        old_rows = (
+            callback.message.reply_markup.inline_keyboard if callback.message.reply_markup else []
+        )
+        extra_rows = [
+            row
+            for row in old_rows
+            if not any((b.callback_data or "").startswith("fav:") for b in row)
+        ]
+        source = next(
+            (
+                SOURCE_BY_CODE.get(b.callback_data.split(":")[2], "catalog")
+                for row in old_rows
+                for b in row
+                if (b.callback_data or "").startswith("go:") and b.callback_data.count(":") == 2
+            ),
+            "catalog",
+        )
         new_markup = build_item_keyboard(item, is_fav, source=source)
         new_markup.inline_keyboard.extend(extra_rows)
         await callback.message.edit_reply_markup(reply_markup=new_markup)
@@ -768,7 +1271,7 @@ async def favorites_page(callback: CallbackQuery):
 async def profile_edit(callback: CallbackQuery, state: FSMContext):
     await safe_answer(callback)
     await state.clear()
-    user = db.get_user(callback.from_user.id)
+    user = await db.run(db.get_user, callback.from_user.id)
     if not user or not user.get("brands"):
         await start_registration(callback.message, state)
         return
@@ -792,18 +1295,27 @@ async def profile_show(callback: CallbackQuery, state: FSMContext):
 async def profile_edit_field(callback: CallbackQuery, state: FSMContext):
     await safe_answer(callback)
     field = callback.data.split(":", 1)[1]
-    user = db.get_user(callback.from_user.id) or {}
+    user = await db.run(db.get_user, callback.from_user.id) or {}
     await state.clear()
     if field == "gender":
-        await callback.message.answer("Укажи пол:", reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
-            InlineKeyboardButton(text="Женский", callback_data="pgender:female"),
-            InlineKeyboardButton(text="Мужской", callback_data="pgender:male"),
-        ]]))
+        await callback.message.answer(
+            "Укажи пол:",
+            reply_markup=InlineKeyboardMarkup(
+                inline_keyboard=[
+                    [
+                        InlineKeyboardButton(text="Женский", callback_data="pgender:female"),
+                        InlineKeyboardButton(text="Мужской", callback_data="pgender:male"),
+                    ]
+                ]
+            ),
+        )
     elif field == "categories":
         selected = sorted(user_categories(user))
         await state.set_state(EditProfile.categories)
         await state.update_data(categories=selected)
-        await callback.message.answer(CATEGORIES_QUESTION, reply_markup=build_categories_keyboard(selected))
+        await callback.message.answer(
+            CATEGORIES_QUESTION, reply_markup=build_categories_keyboard(selected)
+        )
     elif field == "brands":
         await state.set_state(EditProfile.value)
         await state.update_data(field="brands")
@@ -823,7 +1335,7 @@ async def profile_set_gender(callback: CallbackQuery, state: FSMContext):
     await safe_answer(callback, "Сохранено")
     gender = callback.data.split(":", 1)[1]
     if gender in GENDER_TITLES:
-        db.upsert_user_field(callback.from_user.id, gender=gender)
+        await db.run(db.upsert_user_field, callback.from_user.id, gender=gender)
     await show_profile(callback.message, callback.from_user.id)
 
 
@@ -835,12 +1347,12 @@ async def profile_save_value(message: Message, state: FSMContext):
         parsed = await _read_brands(message)
         if parsed is None:
             return
-        db.upsert_user_field(message.from_user.id, brands=", ".join(parsed["brands"]))
+        await db.run(db.upsert_user_field, message.from_user.id, brands=", ".join(parsed["brands"]))
     elif field in NUMBER_FIELDS:
         value = await _read_measure(message, field)
         if value is None:
             return
-        db.upsert_user_field(message.from_user.id, **{field: value})
+        await db.run(db.upsert_user_field, message.from_user.id, **{field: value})
     await state.clear()
     await message.answer("Сохранено ✅", reply_markup=MAIN_MENU)
     await show_profile(message, message.from_user.id)
@@ -863,10 +1375,11 @@ async def cmd_start(message: Message, state: FSMContext):
         await message.answer("Откройте личный чат с ботом и отправьте /start.")
         return
     await state.clear()
-    from seller import role_menu, seller_home
+    from refit.telegram.seller import role_menu, seller_home
 
-    user = db.get_user(message.from_user.id)
+    user = await db.run(db.get_user, message.from_user.id)
     if not user:
+        await message.answer(WELCOME_TEXT)
         await role_menu(message, state)
         return
     if user["role"] == "seller":
@@ -876,7 +1389,7 @@ async def cmd_start(message: Message, state: FSMContext):
 
 
 async def buyer_home(message: Message, user_id: int, state: FSMContext):
-    user = db.get_user(user_id)
+    user = await db.run(db.get_user, user_id)
     if user and user.get("brands"):
         await state.clear()
         await message.answer("Меню покупателя", reply_markup=MAIN_MENU)
@@ -904,6 +1417,8 @@ def parse_measure(field: str, text: str) -> tuple[float | int | None, str | None
         value = float(raw)
     except ValueError:
         return None, f"Введите число, например {example}"
+    if not math.isfinite(value):
+        return None, f"Введите число, например {example}"
     if field == "foot_size":
         if value * 2 != int(value * 2):
             return None, "Размер ноги — целый или с половинкой, например 38 или 37,5"
@@ -928,17 +1443,24 @@ async def _read_measure(message: Message, field: str):
 _NUMBER_STEPS = {
     Registration.age.state: ("age", Registration.height),
     Registration.height.state: ("height_cm", Registration.chest),
-    Registration.chest.state: ("chest_cm", Registration.hips),
+    Registration.chest.state: ("chest_cm", Registration.waist),
+    Registration.waist.state: ("waist_cm", Registration.hips),
     Registration.hips.state: ("hips_cm", Registration.foot_size),
     Registration.foot_size.state: ("foot_size", Registration.categories),
 }
-_STATE_TO_FIELD = {Registration.height.state: "height_cm", Registration.chest.state: "chest_cm",
-                   Registration.hips.state: "hips_cm", Registration.foot_size.state: "foot_size"}
+_STATE_TO_FIELD = {
+    Registration.height.state: "height_cm",
+    Registration.chest.state: "chest_cm",
+    Registration.waist.state: "waist_cm",
+    Registration.hips.state: "hips_cm",
+    Registration.foot_size.state: "foot_size",
+}
 
 
 @router.message(Registration.age)
 @router.message(Registration.height)
 @router.message(Registration.chest)
+@router.message(Registration.waist)
 @router.message(Registration.hips)
 @router.message(Registration.foot_size)
 async def process_number_step(message: Message, state: FSMContext):
@@ -958,19 +1480,39 @@ async def process_number_step(message: Message, state: FSMContext):
 # ---------- Категории: мультивыбор кнопками (S1-02) ----------
 CATEGORIES_QUESTION = (
     "Какие категории интересны? Отметьте одну или несколько и нажмите «Готово».\n"
+    "Для верха и низа можно отметить отдельные подкатегории. "
     "Если ничего не отметить — буду присылать все."
 )
 
 
-def build_categories_keyboard(selected: list[str]) -> InlineKeyboardMarkup:
-    def b(cat):
+def build_categories_keyboard(
+    selected: list[str], parent: str | None = None
+) -> InlineKeyboardMarkup:
+    def option(cat):
         mark = "✅ " if cat in selected else ""
-        return InlineKeyboardButton(text=f"{mark}{CATEGORY_TITLES[cat]}", callback_data=f"pcat:t:{cat}")
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [b("top"), b("bottom")],
-        [b("shoes"), b("accessories")],
-        [InlineKeyboardButton(text="Готово ➡️", callback_data="pcat:done")],
-    ])
+        return InlineKeyboardButton(
+            text=f"{mark}{category_title(cat)}", callback_data=f"pcat:t:{cat}"
+        )
+
+    if parent:
+        rows = [
+            [option(parent)],
+            *[[option(f"{parent}-{child}")] for child in SUBCATEGORIES[parent]],
+        ]
+        rows.append([InlineKeyboardButton(text="Назад к категориям", callback_data="pcat:back")])
+    else:
+        rows = [
+            [option("top"), option("bottom")],
+            [
+                InlineKeyboardButton(
+                    text=f"Подкатегории: {category_title(group)}", callback_data=f"pcat:sub:{group}"
+                )
+                for group in SUBCATEGORIES
+            ],
+            [option("shoes"), option("accessories")],
+        ]
+    rows.append([InlineKeyboardButton(text="Готово ➡️", callback_data="pcat:done")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 @router.callback_query(Registration.categories, F.data.startswith("pcat:"))
@@ -978,24 +1520,38 @@ def build_categories_keyboard(selected: list[str]) -> InlineKeyboardMarkup:
 async def process_categories(callback: CallbackQuery, state: FSMContext):
     data = await state.get_data()
     selected = list(data.get("categories") or [])
-    if callback.data.startswith("pcat:t:"):
-        cat = callback.data.rsplit(":", 1)[1]
-        if cat in PROFILE_CATEGORIES:
-            selected.remove(cat) if cat in selected else selected.append(cat)
-        selected = [c for c in PROFILE_CATEGORIES if c in selected]
-        await state.update_data(categories=selected)
+    payload = callback.data
+    if payload != "pcat:done":
+        parent = None
+        cat = payload.rsplit(":", 1)[1]
+        if payload.startswith("pcat:sub:") and cat in SUBCATEGORIES:
+            parent = cat
+        if payload.startswith("pcat:t:"):
+            group, child = catalog_category_parts(cat)
+            if group in PROFILE_CATEGORIES:
+                if cat in selected:
+                    selected.remove(cat)
+                elif child:
+                    selected = [item for item in selected if item != group]
+                    selected.append(cat)
+                else:
+                    selected = [item for item in selected if not item.startswith(f"{group}-")]
+                    selected.append(group)
+                if child or data.get("pcat_parent") == group:
+                    parent = group
+        await state.update_data(categories=selected, pcat_parent=parent)
         await safe_answer(callback)
-        try:
-            await callback.message.edit_reply_markup(reply_markup=build_categories_keyboard(selected))
-        except TelegramBadRequest:
-            pass
+        with contextlib.suppress(TelegramBadRequest):
+            await callback.message.edit_reply_markup(
+                reply_markup=build_categories_keyboard(selected, parent)
+            )
         return
 
     # «Готово»
     await safe_answer(callback)
     value = ",".join(selected)
     if await state.get_state() == EditProfile.categories.state:
-        db.upsert_user_field(callback.from_user.id, categories=value)
+        await db.run(db.upsert_user_field, callback.from_user.id, categories=value)
         await state.clear()
         await show_profile(callback.message, callback.from_user.id)
         return
@@ -1018,7 +1574,8 @@ async def _read_brands(message: Message) -> dict | None:
         notes.append(f"Распознал: {fixes}")
     if parsed["unknown"]:
         notes.append(
-            "⚠️ Не знаю бренд: " + ", ".join(f"«{u}»" for u in parsed["unknown"])
+            "⚠️ Не знаю бренд: "
+            + ", ".join(f"«{u}»" for u in parsed["unknown"])
             + ". Сохранил как есть, но совпадений может не быть — проверьте написание"
         )
     if notes:
@@ -1033,19 +1590,21 @@ async def process_brands(message: Message, state: FSMContext):
         return
 
     data = await state.get_data()
-    db.upsert_user_field(
+    await db.run(
+        db.upsert_user_field,
         message.from_user.id,
         gender=data.get("gender"),
         age=data.get("age"),
         height_cm=data.get("height_cm"),
         chest_cm=data.get("chest_cm"),
+        waist_cm=data.get("waist_cm"),
         hips_cm=data.get("hips_cm"),
         foot_size=data.get("foot_size"),
         categories=",".join(data.get("categories") or []),
         brands=", ".join(parsed["brands"]),
     )
     await state.clear()
-    user = db.get_user(message.from_user.id) or {}
+    user = await db.run(db.get_user, message.from_user.id) or {}
     await message.answer(
         f"Профиль сохранён! Ваши размеры: {profile_sizes_text(user)}.\n"
         "Пришлю уведомление, когда в каналах появится вещь ваших брендов и категорий, "
@@ -1064,7 +1623,9 @@ async def process_brands(message: Message, state: FSMContext):
 async def open_catalog(callback: CallbackQuery, state: FSMContext):
     await safe_answer(callback)
     await state.clear()
-    await callback.message.answer("Выбери категорию:", reply_markup=build_catalog_category_keyboard())
+    await callback.message.answer(
+        "Выберите режим каталога.", reply_markup=build_catalog_mode_keyboard()
+    )
 
 
 @router.callback_query(F.data.startswith("catalog:cat:") | F.data.startswith("catalog:more:"))
@@ -1073,21 +1634,104 @@ async def process_catalog_category(callback: CallbackQuery):
     await safe_answer(callback)
     key = callback.data.split(":", 2)[2]
     if not is_valid_catalog_key(key):
-        await callback.message.answer("Раздел не найден.", reply_markup=build_catalog_category_keyboard())
+        await callback.message.answer(
+            "Раздел не найден.", reply_markup=build_catalog_mode_keyboard()
+        )
+        return
+    scope, category = catalog_scope_and_category(key)
+    if callback.data.startswith("catalog:cat:") and category in SUBCATEGORIES:
+        await callback.message.answer(
+            f"{category_title(category)} · выберите подкатегорию.",
+            reply_markup=build_catalog_subcategories(scope, category),
+        )
         return
     await show_catalog_batch(callback, key)
 
 
-@router.callback_query(F.data == "catalog:mine")
-async def process_catalog_mine(callback: CallbackQuery):
+@router.callback_query(F.data == "catalog:general")
+async def process_catalog_general(callback: CallbackQuery):
     await safe_answer(callback)
-    await show_catalog_batch(callback, MINE_KEY)
+    await callback.message.answer("Общий каталог", reply_markup=build_general_catalog_keyboard())
+
+
+@router.callback_query((F.data == "catalog:mine") | F.data.startswith("catalog:filters:"))
+async def process_catalog_filters(callback: CallbackQuery, state: FSMContext):
+    await safe_answer(callback)
+    if await state.get_state() == CatalogPrice.range.state:
+        await state.clear()
+    scope = "brands-fit" if callback.data == "catalog:mine" else callback.data.rsplit(":", 1)[1]
+    if not is_filter_scope(scope):
+        scope = "none"
+    text = filter_menu_text(scope)
+    markup = build_catalog_filter_keyboard(scope)
+    if callback.message.text and callback.message.text.startswith(FILTER_MENU_TEXT):
+        try:
+            await callback.message.edit_text(text, reply_markup=markup)
+        except TelegramBadRequest as exc:
+            if "message is not modified" not in str(exc):
+                await callback.message.answer(text, reply_markup=markup)
+    else:
+        await callback.message.answer(text, reply_markup=markup)
+
+
+@router.callback_query(F.data.startswith("catalog:price:"))
+async def process_catalog_price(callback: CallbackQuery, state: FSMContext):
+    await safe_answer(callback)
+    scope = callback.data.rsplit(":", 1)[1]
+    if not is_filter_scope(scope):
+        scope = "none"
+    await state.set_state(CatalogPrice.range)
+    await state.update_data(price_base=price_scope(scope)[0])
+    await callback.message.answer(
+        "Введите минимальную и максимальную цену в рублях, например 1000–5000.",
+        reply_markup=InlineKeyboardMarkup(
+            inline_keyboard=[
+                [InlineKeyboardButton(text="Отмена", callback_data=f"catalog:filters:{scope}")]
+            ]
+        ),
+    )
+
+
+@router.message(CatalogPrice.range)
+async def save_catalog_price(message: Message, state: FSMContext):
+    prices = parse_price_range(message.text or "")
+    if prices is None:
+        await message.answer("Введите две цены от меньшей к большей, например 1000–5000.")
+        return
+    scope = with_price((await state.get_data()).get("price_base", "none"), prices)
+    await state.clear()
+    await message.answer(filter_menu_text(scope), reply_markup=build_catalog_filter_keyboard(scope))
+
+
+@router.callback_query(
+    F.data.startswith("catalog:categories:") | F.data.startswith("catalog:brand:")
+)
+async def process_catalog_scope(callback: CallbackQuery):
+    await safe_answer(callback)
+    scope = callback.data.split(":", 1)[1]
+    if scope.startswith("categories:"):
+        scope = scope.split(":", 1)[1]
+        scope = scope if is_filter_scope(scope) else ""
+    else:
+        longest = _LONGEST_CATEGORY
+        if not is_valid_catalog_key(scope) or len(f"catalog:more:{scope}:{longest}".encode()) > 64:
+            await callback.message.answer(
+                "Выберите бренд.", reply_markup=await db.run(build_brand_filter_keyboard)
+            )
+            return
+    title = catalog_key_title(scope) if scope else "Общий каталог"
+    await callback.message.answer(
+        f"{title} · выберите категорию.",
+        reply_markup=await db.run(build_catalog_category_keyboard, scope),
+    )
 
 
 @router.callback_query(F.data == "catalog:brands")
 async def process_catalog_brands(callback: CallbackQuery):
     await safe_answer(callback)
-    await callback.message.answer("Выбери бренд:", reply_markup=build_brand_filter_keyboard())
+    await callback.message.answer(
+        "Выбери бренд:", reply_markup=await db.run(build_brand_filter_keyboard)
+    )
 
 
 # Совместимость со старыми кнопками вида catalog:bottom (из уже отправленных сообщений)
@@ -1109,21 +1753,26 @@ async def process_feedback(callback: CallbackQuery):
     if verdict not in FEEDBACK_TITLES:
         await safe_answer(callback)
         return
-    post = db.get_post(post_id, visible_only=True)
+    post = await db.run(db.get_post, post_id, visible_only=True)
     if not post:
         await safe_answer(callback)
         return
     user_id = callback.from_user.id
-    previous = db.get_feedback(user_id, post_id)
-    db.save_feedback(
+    previous = await db.run(db.get_feedback, user_id, post_id)
+    await db.run(
+        db.save_feedback,
         user_telegram_id=user_id,
         post_id=post_id,
         brand=post.get("brand"),
         size_label=post.get("size_label"),
         verdict=verdict,
     )
-    db.log_event(user_id, "feedback", post_id)
-    text = "Спасибо, учли!" if previous is None else f"Изменили отзыв: {FEEDBACK_TITLES[verdict].lower()}"
+    await db.run(db.log_event, user_id, "feedback", post_id)
+    text = (
+        "Спасибо, учли!"
+        if previous is None
+        else f"Изменили отзыв: {FEEDBACK_TITLES[verdict].lower()}"
+    )
     await safe_answer(callback, text)
     # Отмечаем выбранный вариант прямо в кнопках
     try:
@@ -1131,10 +1780,13 @@ async def process_feedback(callback: CallbackQuery):
         if markup:
             rows = [
                 build_feedback_row(post_id, verdict)
-                if any((b.callback_data or "").startswith("feedback:") for b in row) else row
+                if any((b.callback_data or "").startswith("feedback:") for b in row)
+                else row
                 for row in markup.inline_keyboard
             ]
-            await callback.message.edit_reply_markup(reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+            await callback.message.edit_reply_markup(
+                reply_markup=InlineKeyboardMarkup(inline_keyboard=rows)
+            )
     except Exception as exc:
         logger.debug("Не удалось отметить отзыв в кнопках: %s", exc)
 
@@ -1150,11 +1802,11 @@ async def process_go_to_seller(callback: CallbackQuery):
         return
     source = SOURCE_BY_CODE.get(parts[2] if len(parts) > 2 else "c", "catalog")
     await safe_answer(callback)
-    post = db.get_post(post_id, visible_only=True)
+    post = await db.run(db.get_post, post_id, visible_only=True)
     if not post or not (post.get("link") or "").startswith("https://t.me/"):
         await callback.message.answer("Пост не найден — возможно, его удалили из канала.")
         return
-    db.log_event(callback.from_user.id, "click", post_id, source)
+    await db.run(db.log_event, callback.from_user.id, "click", post_id, source)
     note = ""
     if post.get("status") == "sold":
         note = "⚠️ Продавец отметил вещь как проданную.\n"
@@ -1162,9 +1814,9 @@ async def process_go_to_seller(callback: CallbackQuery):
         note = "⚠️ Пост удалён из канала.\n"
     await callback.message.answer(
         f"{note}Пост продавца в @{post['channel_username']} — контакты для покупки в нём:\n{post['link']}",
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
-            InlineKeyboardButton(text="Открыть пост ↗", url=post["link"])
-        ]]),
+        reply_markup=InlineKeyboardMarkup(
+            inline_keyboard=[[InlineKeyboardButton(text="Открыть пост ↗", url=post["link"])]]
+        ),
         link_preview_options=post_preview(post["link"]),
     )
 
@@ -1224,35 +1876,39 @@ def build_notify_text(user: dict) -> str:
 @menu_router.message(Command("notify"))
 async def cmd_notify(message: Message, state: FSMContext):
     await state.clear()
-    db.upsert_user_field(message.from_user.id)
-    user = db.get_user(message.from_user.id)
-    await message.answer(build_notify_text(user), reply_markup=build_notify_keyboard(user))
+    await db.run(db.upsert_user_field, message.from_user.id)
+    user = await db.run(db.get_user, message.from_user.id)
+    await message.answer(
+        await db.run(build_notify_text, user), reply_markup=build_notify_keyboard(user)
+    )
 
 
 @menu_router.callback_query(F.data.startswith("notify:"))
 async def process_notify(callback: CallbackQuery):
     user_id = callback.from_user.id
-    db.upsert_user_field(user_id)
+    await db.run(db.upsert_user_field, user_id)
     parts = callback.data.split(":")
     if parts[1] == "on":
-        db.upsert_user_field(user_id, notify_enabled=1)
+        await db.run(db.upsert_user_field, user_id, notify_enabled=1)
         await safe_answer(callback, "Уведомления включены")
     elif parts[1] == "off":
-        db.upsert_user_field(user_id, notify_enabled=0)
+        await db.run(db.upsert_user_field, user_id, notify_enabled=0)
         await safe_answer(callback, "Уведомления выключены")
     elif parts[1] == "limit" and len(parts) == 3 and parts[2].isdigit():
-        db.upsert_user_field(user_id, notify_limit=int(parts[2]), notify_enabled=1)
+        await db.run(db.upsert_user_field, user_id, notify_limit=int(parts[2]), notify_enabled=1)
         await safe_answer(callback, "Лимит сохранён")
     else:
         await safe_answer(callback)
-    user = db.get_user(user_id)
+    user = await db.run(db.get_user, user_id)
     if parts[1] == "show":
-        await callback.message.answer(build_notify_text(user), reply_markup=build_notify_keyboard(user))
+        await callback.message.answer(
+            await db.run(build_notify_text, user), reply_markup=build_notify_keyboard(user)
+        )
         return
-    try:
-        await callback.message.edit_text(build_notify_text(user), reply_markup=build_notify_keyboard(user))
-    except TelegramBadRequest:
-        pass
+    with contextlib.suppress(TelegramBadRequest):
+        await callback.message.edit_text(
+            await db.run(build_notify_text, user), reply_markup=build_notify_keyboard(user)
+        )
 
 
 # ---------- Админ: каналы и статистика (S1-12, S1-13) ----------
@@ -1277,7 +1933,7 @@ async def cmd_channels(message: Message):
     if not is_admin(message.from_user.id):
         await message.answer(UNKNOWN_COMMAND_TEXT, reply_markup=MAIN_MENU)
         return
-    await message.answer(format_channels_list())
+    await message.answer(await db.run(format_channels_list))
 
 
 @menu_router.message(Command("addchannel"))
@@ -1288,9 +1944,11 @@ async def cmd_addchannel(message: Message):
     arg = (message.text or "").split(maxsplit=1)[1:] or [""]
     username = db.normalize_channel(arg[0])
     if not username:
-        await message.answer("Укажите канал: /addchannel username, @username или ссылку t.me/username")
+        await message.answer(
+            "Укажите канал: /addchannel username, @username или ссылку t.me/username"
+        )
         return
-    if db.add_channel(username, added_by=message.from_user.id):
+    if await db.run(db.add_channel, username, added_by=message.from_user.id):
         await message.answer(
             f"Канал @{username} добавлен. Слушатель подхватит его в течение минуты без перезапуска "
             "и загрузит последние посты. Если канал не найдётся — пришлю сообщение."
@@ -1309,9 +1967,11 @@ async def cmd_delchannel(message: Message):
     if not username:
         await message.answer("Укажите канал: /delchannel username")
         return
-    if db.remove_channel(username):
-        await message.answer(f"Канал @{username} выключен: его посты убраны из каталога и рассылки. "
-                             f"Вернуть: /addchannel {username}")
+    if await db.run(db.remove_channel, username):
+        await message.answer(
+            f"Канал @{username} выключен: его посты убраны из каталога и рассылки. "
+            f"Вернуть: /addchannel {username}"
+        )
     else:
         await message.answer(f"@{username} нет среди активных каналов.")
 
@@ -1321,7 +1981,7 @@ async def cmd_stats(message: Message):
     if not is_admin(message.from_user.id):
         await message.answer(UNKNOWN_COMMAND_TEXT, reply_markup=MAIN_MENU)
         return
-    await message.answer(stats.format_stats(stats.collect_stats()))
+    await message.answer(stats.format_stats(await db.run(stats.collect_stats)))
 
 
 @router.message()
@@ -1329,7 +1989,7 @@ async def fallback_message(message: Message):
     if message.text and message.text.startswith("/"):
         await message.answer(UNKNOWN_COMMAND_TEXT, reply_markup=MAIN_MENU)
         return
-    user = db.get_user(message.from_user.id)
+    user = await db.run(db.get_user, message.from_user.id)
     if user and user.get("brands"):
         await message.answer("Выберите раздел на кнопках внизу 👇", reply_markup=MAIN_MENU)
     else:
@@ -1374,7 +2034,10 @@ def normalize_proxy_url(raw: str | None, source: str = "PROXY_URL") -> str | Non
             _proxy_warned.add(source)
             logger.warning(
                 "Прокси из переменной %s не распознан: %r. Нужен вид socks5://127.0.0.1:10808 "
-                "или http://127.0.0.1:8080. Подключаюсь без прокси.", source, raw)
+                "или http://127.0.0.1:8080. Подключаюсь без прокси.",
+                source,
+                raw,
+            )
         return None
     return value
 
@@ -1387,7 +2050,11 @@ def get_proxy_url() -> str | None:
             value = raw.strip()
             # «host:port:secret» — это MTProto-прокси: им пользуется только чтение каналов (Telethon),
             # Bot API через MTProto не работает
-            if "://" not in value and value.count(":") == 2 and value.split(":")[1].strip().isdigit():
+            if (
+                "://" not in value
+                and value.count(":") == 2
+                and value.split(":")[1].strip().isdigit()
+            ):
                 continue
             return normalize_proxy_url(raw, name)
     return None
@@ -1433,13 +2100,13 @@ async def on_error(event: ErrorEvent):
 
 
 def create_dispatcher() -> Dispatcher:
-    # Состояния анкеты и правки профиля хранятся в SQLite и переживают перезапуск (S1-15)
-    dp = Dispatcher(storage=SQLiteStorage())
+    # Состояния анкеты и правки профиля хранятся в базе данных и переживают перезапуск (S1-15)
+    dp = Dispatcher(storage=DatabaseStorage())
     dp.errors.register(on_error)
     # Любое сообщение или нажатие вне каталога останавливает начатую выдачу карточек
     dp.message.outer_middleware(stop_catalog_middleware)
     dp.callback_query.outer_middleware(stop_catalog_middleware)
-    from seller import create_router
+    from refit.telegram.seller import create_router
 
     dp.include_router(create_router())
     dp.include_router(menu_router)
@@ -1448,7 +2115,7 @@ def create_dispatcher() -> Dispatcher:
 
 
 async def run_bot_polling(bot: Bot | None = None):
-    db.init_db()
+    await db.run(db.ensure_db)
     bot = bot or create_bot()
     dp = create_dispatcher()
     me = await bot.get_me()
@@ -1456,9 +2123,13 @@ async def run_bot_polling(bot: Bot | None = None):
         await bot.set_my_commands(BOT_COMMANDS)  # меню команд слева от поля ввода
     except Exception as exc:
         logger.warning("Не удалось установить команды бота: %s", exc)
+    try:
+        await bot.set_my_description(description=WELCOME_TEXT)
+    except (TelegramBadRequest, TelegramNetworkError) as exc:
+        logger.warning("Не удалось обновить описание бота: %s", exc)
     logger.info("Бот @%s запущен, жду сообщения", me.username)
     await bot.delete_webhook(drop_pending_updates=False)
-    from subscriptions import monitor_subscriptions
+    from refit.telegram.subscriptions import monitor_subscriptions
 
     subscription_check = asyncio.create_task(monitor_subscriptions(bot))
     try:
@@ -1469,4 +2140,7 @@ async def run_bot_polling(bot: Bot | None = None):
 
 
 if __name__ == "__main__":
-    asyncio.run(run_bot_polling())
+    try:
+        asyncio.run(run_bot_polling())
+    finally:
+        db.close_pools()

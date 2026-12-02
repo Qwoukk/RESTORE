@@ -12,45 +12,52 @@
 Первый запуск запросит номер телефона и код подтверждения — дальше сессия
 сохраняется в файле refit_session.session, повторный вход не требуется.
 """
+
 import asyncio
+import contextlib
 import logging
 import os
 import sqlite3
 import sys
 import time
+from datetime import UTC, datetime, timedelta
 from urllib.parse import unquote, urlparse
 
 from aiogram import Bot
 from dotenv import load_dotenv
-from telethon import TelegramClient, events, utils as tg_utils
+from telethon import TelegramClient, events
+from telethon import utils as tg_utils
+from telethon.errors import FloodWaitError
 from telethon.tl.custom.message import Message as TgMessage
 from telethon.tl.types import Channel
 
-import database as db
-import stats
-from bot import (
+from refit import stats
+from refit.catalog.brands import display_brand
+from refit.catalog.extractor import extract_all, format_condition, format_measurements
+from refit.catalog.matching import match_reason
+from refit.catalog.sizing import fit_label
+from refit.storage import database as db
+from refit.storage.seller_store import finish_refresh, pending_refreshes, verify_channel_identity
+from refit.telegram.bot import (
     alert_admins,
     build_notification_keyboard,
     can_notify,
     post_preview,
     require_env,
 )
-from brands import display_brand
-from extractor import extract_all, format_condition, format_measurements
-from matching import match_reason
-from sizing import fit_label
-from seller_store import finish_refresh, pending_refreshes, verify_channel_identity
 
 load_dotenv(override=True)
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("listener")
 
-SESSION_NAME = "refit_session"
+SESSION_NAME = os.getenv("TELETHON_SESSION", "refit_session")
 # Сколько последних постов каждого канала загружать при старте
 HISTORY_LIMIT = int(os.getenv("HISTORY_LIMIT", "50"))
 # Как часто (в минутах) перепроверять каналы на правки вида SOLD и удалённые посты
 SYNC_INTERVAL_MIN = int(os.getenv("SYNC_INTERVAL_MIN", "30"))
+RECHECK_INTERVAL_SEC = 60
+RECHECK_BATCH_SIZE = 50
 # Как часто (в секундах) проверять список каналов в базе: новый канал от админа подхватывается без перезапуска
 CHANNEL_RELOAD_SEC = int(os.getenv("CHANNEL_RELOAD_SEC", "30"))
 # Сообщать админу, если слушатель не на связи дольше стольких секунд
@@ -76,7 +83,9 @@ CHANNELS = [
 
 
 def get_proxy_url() -> str | None:
-    from bot import get_proxy_url as bot_proxy_url  # одна логика разбора прокси для бота и слушателя
+    from refit.telegram.bot import (
+        get_proxy_url as bot_proxy_url,  # одна логика разбора прокси для бота и слушателя
+    )
 
     return bot_proxy_url()
 
@@ -124,13 +133,16 @@ def normalize_mtproxy_secret(secret: str) -> str | None:
             data = None
     if data is None:
         try:
-            data = base64.urlsafe_b64decode(value.replace("+", "-").replace("/", "_") + "=" * (-len(value) % 4))
+            data = base64.urlsafe_b64decode(
+                value.replace("+", "-").replace("/", "_") + "=" * (-len(value) % 4)
+            )
         except (binascii.Error, ValueError):
             return None
     if data[:1] == b"\xee":
         raise ValueError(
             "у этого MTProto-прокси ee-секрет (маскировка под TLS) — Telethon такие не поддерживает. "
-            "Нужен прокси с обычным секретом (32 hex-символа) или с секретом, начинающимся на dd")
+            "Нужен прокси с обычным секретом (32 hex-символа) или с секретом, начинающимся на dd"
+        )
     if len(data) == 16 or (len(data) == 17 and data[0] == 0xDD):
         return data.hex()
     return None
@@ -147,6 +159,7 @@ def looks_like_mtproxy(raw: str | None) -> bool:
 def _split_mtproxy(raw: str) -> tuple[str, int, str]:
     if "proxy?" in raw:
         from urllib.parse import parse_qs
+
         q = parse_qs(urlparse(raw if "://" in raw else "https://" + raw).query)
         return q["server"][0], int(q["port"][0]), q["secret"][0]
     host, port, secret = raw.rsplit(":", 2)
@@ -162,8 +175,10 @@ def parse_mtproxy():
     raw = (os.getenv("MTPROXY") or "").strip()
     if not raw and looks_like_mtproxy(os.getenv("PROXY_URL")):
         raw = os.getenv("PROXY_URL").strip()
-        logger.info("В PROXY_URL записан MTProto-прокси — использую его для чтения каналов "
-                    "(правильнее перенести в MTPROXY=...)")
+        logger.info(
+            "В PROXY_URL записан MTProto-прокси — использую его для чтения каналов "
+            "(правильнее перенести в MTPROXY=...)"
+        )
     if not raw:
         return None
     for candidate in [c.strip() for c in raw.replace("\n", ";").split(";") if c.strip()]:
@@ -174,10 +189,14 @@ def parse_mtproxy():
             logger.warning("MTProto-прокси %s пропущен: %s", candidate.split(":")[0], exc)
             continue
         except (KeyError, IndexError):
-            logger.warning("MTProto-прокси не разобран: %r — нужен вид host:port:secret", candidate[:60])
+            logger.warning(
+                "MTProto-прокси не разобран: %r — нужен вид host:port:secret", candidate[:60]
+            )
             continue
         if not hex_secret:
-            logger.warning("MTProto-прокси %s пропущен: секрет не похож на 16 байт в hex или base64", host)
+            logger.warning(
+                "MTProto-прокси %s пропущен: секрет не похож на 16 байт в hex или base64", host
+            )
             continue
         return host, port, hex_secret
     return None
@@ -193,19 +212,28 @@ def create_client() -> TelegramClient:
     mtproxy = parse_mtproxy()
     if mtproxy:
         from telethon import connection
+
         # dd-секрет — только «рандомизированный» режим; обычный секрет — обычный Intermediate
-        kwargs["connection"] = (connection.ConnectionTcpMTProxyRandomizedIntermediate
-                                if mtproxy[2].lower().startswith("dd")
-                                else connection.ConnectionTcpMTProxyIntermediate)
+        kwargs["connection"] = (
+            connection.ConnectionTcpMTProxyRandomizedIntermediate
+            if mtproxy[2].lower().startswith("dd")
+            else connection.ConnectionTcpMTProxyIntermediate
+        )
         kwargs["proxy"] = mtproxy
         logger.info("Telethon: подключение через MTProto-прокси %s:%s", mtproxy[0], mtproxy[1])
     else:
         proxy = build_telethon_proxy()
         if proxy:
             kwargs["proxy"] = proxy
-            logger.info("Telethon: подключение через прокси %s://%s:%s",
-                        proxy["proxy_type"], proxy["addr"], proxy["port"])
-    return TelegramClient(SESSION_NAME, int(require_env("API_ID")), require_env("API_HASH"), **kwargs)
+            logger.info(
+                "Telethon: подключение через прокси %s://%s:%s",
+                proxy["proxy_type"],
+                proxy["addr"],
+                proxy["port"],
+            )
+    return TelegramClient(
+        SESSION_NAME, int(require_env("API_ID")), require_env("API_HASH"), **kwargs
+    )
 
 
 CONNECT_HELP = (
@@ -222,14 +250,13 @@ CONNECT_HELP = (
 
 async def _safe_disconnect(client: TelegramClient) -> None:
     # Закрываем соединение до конца, иначе при выходе сыпятся «Task was destroyed but it is pending!»
-    try:
+    with contextlib.suppress(Exception):
         await asyncio.wait_for(client.disconnect(), timeout=10)
-    except Exception:
-        pass
 
 
-async def start_client(client: TelegramClient, connect_timeout: float = 45,
-                       allow_login: bool = True) -> TelegramClient:
+async def start_client(
+    client: TelegramClient, connect_timeout: float = 45, allow_login: bool = True
+) -> TelegramClient:
     """
     Подключение и авторизация Telethon. Вызывается ДО запуска бота: при первом входе
     Telethon спрашивает телефон и код через input(), а это блокирует весь event loop.
@@ -270,20 +297,28 @@ async def start_client(client: TelegramClient, connect_timeout: float = 45,
 
 
 # ---------- Сохранение постов ----------
-async def store_message(client: TelegramClient, msg: TgMessage, channel: str) -> tuple[int, dict, bool]:
+async def store_message(
+    client: TelegramClient, msg: TgMessage, channel: str
+) -> tuple[int | None, dict, bool]:
     """
     Сохраняет пост в базу или обновляет его, если текст поменялся (например, дописали SOLD).
     Возвращает (post_id, извлечённые поля, is_new).
     """
     text = msg.raw_text or ""
     fields = extract_all(text)
-    post_id, is_new = db.save_post(
+    updated = getattr(msg, "edit_date", None) or msg.date
+    post_id, is_new = await db.run(
+        db.save_post,
         channel_username=channel,
         message_id=msg.id,
         text=text,
         photo_id=str(msg.photo.id) if msg.photo else None,
         link=f"https://t.me/{channel}/{msg.id}",
         fields=fields,
+        require_channel=True,
+        source_updated_at=updated.astimezone(UTC).isoformat(sep=" ", timespec="seconds")
+        if updated
+        else None,
         posted_at=msg.date.strftime("%Y-%m-%d %H:%M:%S") if msg.date else None,
     )
     # Фото не скачиваем: в карточке бот даёт ссылку на пост, и Telegram сам показывает фото в превью
@@ -308,7 +343,7 @@ async def sync_channel(client: TelegramClient, username: str, entity) -> tuple[i
         seen_ids.append(msg.id)
         if not is_product_post(msg):
             continue
-        before = db.get_post_status(username, msg.id)
+        before = await db.run(db.get_post_status, username, msg.id)
         _, fields, is_new = await store_message(client, msg, username)
         new_count += is_new
         if before == "available" and fields["is_sold"]:
@@ -316,7 +351,7 @@ async def sync_channel(client: TelegramClient, username: str, entity) -> tuple[i
 
     deleted = 0
     if seen_ids:
-        deleted = db.mark_missing_posts_deleted(username, min(seen_ids), seen_ids)
+        deleted = await db.run(db.mark_missing_posts_deleted, username, min(seen_ids), seen_ids)
     return new_count, sold_count, deleted
 
 
@@ -324,18 +359,21 @@ async def load_history(client: TelegramClient, channels: dict[str, object]):
     """Подгружает/обновляет последние посты каналов (при старте и потом периодически)."""
     totals = [0, 0, 0]
     for username, entity in list(channels.items()):  # список могут менять, пока идёт синхронизация
-        if not db.channel_visible(username):
+        if not await db.run(db.channel_visible, username):
             continue
         try:
             counts = await sync_channel(client, username, entity)
         except Exception as exc:
             logger.warning("Не удалось прочитать историю @%s: %s", username, exc)
             continue
-        totals = [a + b for a, b in zip(totals, counts)]
+        totals = [a + b for a, b in zip(totals, counts, strict=True)]
         if any(counts):
             logger.info("@%s: новых %s, продано %s, удалено %s", username, *counts)
-    logger.info("Каналы синхронизированы: новых %s, стало продано %s, удалено %s. В каталоге: %s",
-                *totals, db.count_posts_by_category())
+    logger.info(
+        "Каналы синхронизированы: новых %s, стало продано %s, удалено %s. В каталоге: %s",
+        *totals,
+        await db.run(db.count_posts_by_category),
+    )
 
 
 async def periodic_sync(client: TelegramClient, channels: dict[str, object]):
@@ -350,9 +388,53 @@ async def periodic_sync(client: TelegramClient, channels: dict[str, object]):
             logger.exception("Ошибка периодической синхронизации")
 
 
+async def recheck_old_posts(client: TelegramClient, channels: dict[str, object]) -> None:
+    cutoff = (datetime.now(UTC) - timedelta(minutes=SYNC_INTERVAL_MIN)).isoformat(
+        sep=" ", timespec="seconds"
+    )
+    for username, entity in list(channels.items()):
+        try:
+            if not await db.run(db.channel_visible, username):
+                continue
+            ids = await db.run(db.posts_due_for_recheck, username, cutoff, RECHECK_BATCH_SIZE)
+            if not ids:
+                continue
+            messages = await client.get_messages(entity, ids=ids)
+            pairs = list(zip(ids, messages, strict=True))
+            if any(
+                message is not None and message.id != message_id for message_id, message in pairs
+            ):
+                raise ValueError("Telegram вернул сообщения в неожиданном порядке")
+            deleted = []
+            for message_id, message in pairs:
+                if message is None:
+                    deleted.append(message_id)
+                else:
+                    await store_message(client, message, username)
+            if deleted:
+                await db.run(db.mark_posts_deleted, username, deleted)
+        except FloodWaitError:
+            raise
+        except Exception:
+            logger.exception("Не удалось перепроверить старые объявления @%s", username)
+
+
+async def periodic_recheck(client: TelegramClient, channels: dict[str, object]) -> None:
+    while True:
+        delay = RECHECK_INTERVAL_SEC
+        if client.is_connected():
+            try:
+                await recheck_old_posts(client, channels)
+            except FloodWaitError as exc:
+                delay = max(delay, exc.seconds)
+                logger.warning("Telegram попросил отложить перепроверку объявлений на %s с", delay)
+        await asyncio.sleep(delay)
+
+
 # ---------- Уведомления ----------
-async def notify_matching_users(bot: Bot, post_id: int, channel_username: str, message_id: int,
-                                text: str, fields: dict):
+async def notify_matching_users(
+    bot: Bot, post_id: int, channel_username: str, message_id: int, text: str, fields: dict
+):
     """
     Мэтчинг (S1-07): бренд + категория + размер по замерам. Неструктурированные посты
     (без бренда или размера) в автомэтчинге не участвуют (S1-09) — см. matching.py.
@@ -364,20 +446,20 @@ async def notify_matching_users(bot: Bot, post_id: int, channel_username: str, m
         return
     link = f"https://t.me/{channel_username}/{message_id}"
 
-    post = db.get_post(post_id, visible_only=True)
-    if not post or not db.channel_visible(channel_username):
+    post = await db.run(db.get_post, post_id, visible_only=True)
+    if not post or not await db.run(db.channel_visible, channel_username):
         return
     candidate = {**post, **fields}
 
-    for user in db.get_all_users():
+    for user in await db.run(db.get_all_users):
         reason = match_reason(user, candidate)
         if reason is not None:
             if reason == "unstructured":
                 return  # для всех пользователей одинаково
             continue
-        if db.was_notified(user["telegram_id"], post_id):
+        if await db.run(db.was_notified, user["telegram_id"], post_id):
             continue
-        if not can_notify(user):
+        if not await db.run(can_notify, user):
             continue
 
         caption = (
@@ -385,12 +467,16 @@ async def notify_matching_users(bot: Bot, post_id: int, channel_username: str, m
             f"{(text or '')[:300]}\n\n"
             f"Бренд: {display_brand(brand)} | Размер: {fields.get('size_label') or '—'} | "
             f"Цена: {fields.get('price') or '—'}\n"
-            + (f"Замеры: {format_measurements(fields.get('measurements'))}\n" if fields.get("measurements") else "")
+            + (
+                f"Замеры: {format_measurements(fields.get('measurements'))}\n"
+                if fields.get("measurements")
+                else ""
+            )
             + f"{fit_label(user, fields.get('size_label'), fields.get('category'), fields.get('measurements'))}\n"
             f"Состояние: {format_condition(fields.get('condition'), fields.get('condition_score'))}\n"
             f"Ссылка: {link}"
         )
-        if not db.channel_visible(channel_username):
+        if not await db.run(db.channel_visible, channel_username):
             return
         try:
             await bot.send_message(
@@ -399,22 +485,31 @@ async def notify_matching_users(bot: Bot, post_id: int, channel_username: str, m
                 reply_markup=build_notification_keyboard(post_id, link),
                 link_preview_options=post_preview(link),
             )
-            db.mark_notified(user["telegram_id"], post_id)
-            db.log_event(user["telegram_id"], "notify", post_id, "notification")
+            await db.run(db.mark_notified, user["telegram_id"], post_id)
+            await db.run(db.log_event, user["telegram_id"], "notify", post_id, "notification")
         except Exception as e:
             logger.warning("Не удалось отправить уведомление %s: %s", user["telegram_id"], e)
 
 
 # ---------- Основной цикл ----------
-async def resolve_channels(client: TelegramClient, usernames: list[str]) -> tuple[dict[str, object], dict[str, str]]:
+async def resolve_channels(
+    client: TelegramClient, usernames: list[str]
+) -> tuple[dict[str, object], dict[str, str]]:
     """Находит каналы по username. Возвращает (найденные, {username: ошибка})."""
     resolved, failed = {}, {}
     for username in usernames:
         try:
             entity = await client.get_entity(username)
-            public_channel = (isinstance(entity, Channel) and entity.broadcast
-                              and (entity.username or "").lower() == username.lower())
-            verify_channel_identity(username, tg_utils.get_peer_id(entity) if public_channel else None)
+            public_channel = (
+                isinstance(entity, Channel)
+                and entity.broadcast
+                and (entity.username or "").lower() == username.lower()
+            )
+            await db.run(
+                verify_channel_identity,
+                username,
+                tg_utils.get_peer_id(entity) if public_channel else None,
+            )
             resolved[username] = entity
         except Exception as exc:
             failed[username] = str(exc)[:200]
@@ -429,15 +524,14 @@ def _same(a: str, b: str) -> bool:
 def _peer_ids(entity) -> set[int]:
     """id канала в обоих форматах: 123456 и -100123456 (так приходит event.chat_id)."""
     ids = {entity.id}
-    try:
+    with contextlib.suppress(TypeError, ValueError):
         ids.add(tg_utils.get_peer_id(entity))
-    except (TypeError, ValueError):
-        pass
     return ids
 
 
-async def reload_channels(client: TelegramClient, bot: Bot, channels: dict, entity_ids: dict,
-                          once: bool = False):
+async def reload_channels(
+    client: TelegramClient, bot: Bot, channels: dict, entity_ids: dict, once: bool = False
+):
     """
     Сверяет слушаемые каналы с таблицей channels (S1-12): новые от админа подхватываются
     без перезапуска (и сразу загружается их история), выключенные перестают слушаться.
@@ -445,8 +539,8 @@ async def reload_channels(client: TelegramClient, bot: Bot, channels: dict, enti
     alerted_errors: set[str] = set()
     while True:
         try:
-            wanted = db.get_channels(active_only=True)
-            refreshes = pending_refreshes()
+            wanted = await db.run(db.get_channels, active_only=True)
+            refreshes = await db.run(pending_refreshes)
             # Отключённые каналы и каналы, которые нужно подключить заново после просрочки.
             for name in list(channels):
                 if name not in refreshes and any(_same(name, w) for w in wanted):
@@ -463,7 +557,7 @@ async def reload_channels(client: TelegramClient, bot: Bot, channels: dict, enti
                     channels[name] = entity
                     for peer_id in _peer_ids(entity):
                         entity_ids[peer_id] = name
-                    db.set_channel_error(name, None)
+                    await db.run(db.set_channel_error, name, None)
                     alerted_errors.discard(name.lower())
                     try:
                         counts = await sync_channel(client, name, entity)
@@ -472,17 +566,24 @@ async def reload_channels(client: TelegramClient, bot: Bot, channels: dict, enti
                         counts = (0, 0, 0)
                     else:
                         if name in refreshes:
-                            finish_refresh(name, refreshes[name])
+                            await db.run(finish_refresh, name, refreshes[name])
                     logger.info("Подхвачен канал @%s: загружено новых постов %s", name, counts[0])
                     if not once:
-                        await alert_admins(bot, f"✅ Канал @{name} подключён, загружено постов: {counts[0]}")
+                        await alert_admins(
+                            bot, f"✅ Канал @{name} подключён, загружено постов: {counts[0]}"
+                        )
                 for name, error in failed.items():
-                    db.set_channel_error(name, "не найден или нет доступа")
+                    await db.run(db.set_channel_error, name, "не найден или нет доступа")
                     if name.lower() not in alerted_errors and not once:
                         alerted_errors.add(name.lower())
-                        await alert_admins(bot, f"⚠️ Канал @{name} не найден или недоступен: {error}\n"
-                                                f"Проверьте username или уберите: /delchannel {name}")
-                stats.set_listener_connected(stats.LISTENER_STATUS["connected"], channels=len(channels))
+                        await alert_admins(
+                            bot,
+                            f"⚠️ Канал @{name} не найден или недоступен: {error}\n"
+                            f"Проверьте username или уберите: /delchannel {name}",
+                        )
+                stats.set_listener_connected(
+                    stats.LISTENER_STATUS["connected"], channels=len(channels)
+                )
         except Exception:
             logger.exception("Ошибка при обновлении списка каналов")
         if once:
@@ -518,15 +619,16 @@ async def connection_watchdog(client: TelegramClient, bot: Bot, check_sec: int =
 
 
 async def run_listener(client: TelegramClient | None = None, bot: Bot | None = None):
-    db.init_db()
+    await db.run(db.ensure_db)
     if client is None:
         client = await start_client(create_client())
     if bot is None:
-        from bot import create_bot
+        from refit.telegram.bot import create_bot
+
         bot = create_bot()
 
     # Первый запуск: стартовый список из кода переносится в таблицу channels
-    db.seed_channels(CHANNELS)
+    await db.run(db.seed_channels, CHANNELS)
     channels: dict[str, object] = {}
     entity_ids: dict[int, str] = {}
     await reload_channels(client, bot, channels, entity_ids, once=True)
@@ -547,16 +649,23 @@ async def run_listener(client: TelegramClient | None = None, bot: Bot | None = N
             if not is_product_post(msg):
                 return
             channel_username = entity_ids[event.chat_id]
-            if not db.channel_visible(channel_username):
+            if not await db.run(db.channel_visible, channel_username):
                 return
             post_id, fields, is_new = await store_message(client, msg, channel_username)
             if not is_new:
                 return  # такой пост уже обрабатывался (дубликат)
             stats.LISTENER_STATUS["last_post_at"] = time.time()
-            logger.info("Новый пост из @%s: категория=%s бренд=%s состояние=%s продано=%s",
-                        channel_username, fields["category"], fields["brand"],
-                        fields["condition"], fields["is_sold"])
-            await notify_matching_users(bot, post_id, channel_username, msg.id, msg.raw_text, fields)
+            logger.info(
+                "Новый пост из @%s: категория=%s бренд=%s состояние=%s продано=%s",
+                channel_username,
+                fields["category"],
+                fields["brand"],
+                fields["condition"],
+                fields["is_sold"],
+            )
+            await notify_matching_users(
+                bot, post_id, channel_username, msg.id, msg.raw_text, fields
+            )
         except Exception:
             logger.exception("Ошибка при обработке нового поста")
 
@@ -566,14 +675,14 @@ async def run_listener(client: TelegramClient | None = None, bot: Bot | None = N
             return
         try:
             msg = event.message
-            if not is_product_post(msg):
-                return
             channel_username = entity_ids[event.chat_id]
-            if not db.channel_visible(channel_username):
+            if not await db.run(db.channel_visible, channel_username):
                 return
             _, fields, _ = await store_message(client, msg, channel_username)
             if fields["is_sold"]:
-                logger.info("@%s/%s помечен как проданный — убран из каталога", channel_username, msg.id)
+                logger.info(
+                    "@%s/%s помечен как проданный — убран из каталога", channel_username, msg.id
+                )
         except Exception:
             logger.exception("Ошибка при обработке изменённого поста")
 
@@ -581,7 +690,7 @@ async def run_listener(client: TelegramClient | None = None, bot: Bot | None = N
         try:
             username = entity_ids.get(event.chat_id)
             if username:
-                n = db.mark_posts_deleted(username, list(event.deleted_ids))
+                n = await db.run(db.mark_posts_deleted, username, list(event.deleted_ids))
                 if n:
                     logger.info("@%s: удалено постов %s — убраны из каталога", username, n)
         except Exception:
@@ -593,6 +702,7 @@ async def run_listener(client: TelegramClient | None = None, bot: Bot | None = N
     # История, периодическая перепроверка, список каналов и связь — в фоне
     background = [
         asyncio.create_task(periodic_sync(client, channels)),
+        asyncio.create_task(periodic_recheck(client, channels)),
         asyncio.create_task(reload_channels(client, bot, channels, entity_ids)),
         asyncio.create_task(connection_watchdog(client, bot)),
     ]
@@ -606,7 +716,9 @@ async def run_listener(client: TelegramClient | None = None, bot: Bot | None = N
                 await client.run_until_disconnected()
                 logger.warning("Telethon отключился. Переподключение через 10 секунд...")
             except ConnectionError as exc:
-                logger.warning("Не удалось подключиться к Telegram: %s. Повтор через 10 секунд.", exc)
+                logger.warning(
+                    "Не удалось подключиться к Telegram: %s. Повтор через 10 секунд.", exc
+                )
             except Exception:
                 logger.exception("Listener упал с ошибкой. Перезапуск через 10 секунд.")
             stats.set_listener_connected(False)
@@ -614,7 +726,11 @@ async def run_listener(client: TelegramClient | None = None, bot: Bot | None = N
     finally:
         for task in background:
             task.cancel()
+        await asyncio.gather(*background, return_exceptions=True)
 
 
 if __name__ == "__main__":
-    asyncio.run(run_listener())
+    try:
+        asyncio.run(run_listener())
+    finally:
+        db.close_pools()

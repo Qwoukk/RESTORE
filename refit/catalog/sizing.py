@@ -13,6 +13,7 @@
 Пример: обхват груди 86 см → S, RU 42–44, EU 36–38; по бирке может подойти и XS или M —
 это зависит от бренда, поэтому соседний размер тоже считается «скорее подойдёт» с пояснением.
 """
+
 import re
 
 LETTERS = ["XXS", "XS", "S", "M", "L", "XL", "XXL", "XXXL"]
@@ -20,27 +21,62 @@ LETTERS = ["XXS", "XS", "S", "M", "L", "XL", "XXL", "XXXL"]
 # Буквенный код EN 13402-3: диапазоны обхвата груди, см (нижняя граница включительно).
 # XXS–L — по стандарту; XL и больше у женщин — с тем же шагом, что у мужчин.
 LETTER_RANGES = {
-    "female": [("XXS", 66, 74), ("XS", 74, 82), ("S", 82, 90), ("M", 90, 98), ("L", 98, 106),
-               ("XL", 106, 114), ("XXL", 114, 126), ("XXXL", 126, 138)],
-    "male": [("XXS", 70, 78), ("XS", 78, 86), ("S", 86, 94), ("M", 94, 102), ("L", 102, 110),
-             ("XL", 110, 118), ("XXL", 118, 129), ("XXXL", 129, 141)],
+    "female": [
+        ("XXS", 66, 74),
+        ("XS", 74, 82),
+        ("S", 82, 90),
+        ("M", 90, 98),
+        ("L", 98, 106),
+        ("XL", 106, 114),
+        ("XXL", 114, 126),
+        ("XXXL", 126, 138),
+    ],
+    "male": [
+        ("XXS", 70, 78),
+        ("XS", 78, 86),
+        ("S", 86, 94),
+        ("M", 94, 102),
+        ("L", 102, 110),
+        ("XL", 110, 118),
+        ("XXL", 118, 129),
+        ("XXXL", 129, 141),
+    ],
 }
-BOUNDARY_CM = 1      # у границы диапазона — оба размера («S/M»)
-NEIGHBOR_CM = 4      # до соседнего размера ≤ 4 см — по бирке может подойти и он (зависит от бренда)
+BOUNDARY_CM = 1  # у границы диапазона — оба размера («S/M»)
+NEIGHBOR_CM = 4  # до соседнего размера ≤ 4 см — по бирке может подойти и он (зависит от бренда)
 
 # Пересчёт талии и бёдер в «эквивалентный обхват груди» (типовые пропорции EN 13402-3)
 EQUIV_CHEST = {
-    "female": {"chest": 0, "hips": -8, "waist": 16},   # бюст 88 ↔ бёдра 96 ↔ талия 72
-    "male": {"chest": 0, "hips": -6, "waist": 12},     # drop = талия − грудь = −12
+    "female": {"chest": 0, "hips": -8, "waist": 16},  # бюст 88 ↔ бёдра 96 ↔ талия 72
+    "male": {"chest": 0, "hips": -6, "waist": 12},  # drop = талия − грудь = −12
 }
 # EU = RU − 6 (женские), EU = RU (мужские)
 EU_OFFSET = {"female": 6, "male": 0}
 # Размер джинсов W по RU-размеру низа (типовые таблицы магазинов)
 W_SIZES = {
-    "female": {38: [23, 24], 40: [24, 25], 42: [25, 26], 44: [26, 27], 46: [28, 29], 48: [29, 30],
-               50: [31, 32], 52: [33, 34], 54: [34, 36], 56: [36, 38]},
-    "male": {42: [27, 28], 44: [28, 29], 46: [30, 31], 48: [31, 32], 50: [33, 34], 52: [34, 36],
-             54: [36, 38], 56: [38, 40], 58: [40, 42]},
+    "female": {
+        38: [23, 24],
+        40: [24, 25],
+        42: [25, 26],
+        44: [26, 27],
+        46: [28, 29],
+        48: [29, 30],
+        50: [31, 32],
+        52: [33, 34],
+        54: [34, 36],
+        56: [36, 38],
+    },
+    "male": {
+        42: [27, 28],
+        44: [28, 29],
+        46: [30, 31],
+        48: [31, 32],
+        50: [33, 34],
+        52: [34, 36],
+        54: [36, 38],
+        56: [38, 40],
+        58: [40, 42],
+    },
 }
 
 # Допустимые значения замеров (S1-04): (минимум, максимум)
@@ -136,7 +172,7 @@ def parse_post_size(size_label: str | None) -> dict | None:
     parts = [_LETTER_ALIASES.get(p, p) for p in parts]
     if parts and all(p in LETTERS for p in parts):
         idx = sorted(LETTERS.index(p) for p in parts)
-        return {"kind": "letters", "values": LETTERS[idx[0]: idx[-1] + 1]}
+        return {"kind": "letters", "values": LETTERS[idx[0] : idx[-1] + 1]}
     try:
         return {"kind": "number", "value": float(label.replace(",", "."))}
     except ValueError:
@@ -145,7 +181,9 @@ def parse_post_size(size_label: str | None) -> dict | None:
 
 # ---------- Отметка «подойдёт / не подойдёт» ----------
 FITS, NO_FIT, UNKNOWN, NO_PROFILE = "fits", "no", "unknown", "no_profile"
-NEIGHBOR = "neighbor"  # внутреннее: бирка на соседний размер — наружу отдаётся как FITS с пояснением
+NEIGHBOR = (
+    "neighbor"  # внутреннее: бирка на соседний размер — наружу отдаётся как FITS с пояснением
+)
 
 
 def _label_verdict(user: dict | None, size_label: str | None, category: str | None) -> str:
@@ -213,8 +251,8 @@ STRETCH_BONUS = 4  # тянется / на резинке — можно на с
 # Длина брюк по боковому шву ≈ 0,62 роста, шаговый шов ≈ 0,46 роста
 PANTS_LENGTH_RATIO = 0.62
 INSEAM_RATIO = 0.46
-LENGTH_TOO_SHORT, LENGTH_TOO_LONG = -6, 10   # см от ожидаемой длины
-SHORTS_MAX_LENGTH = 70                       # короче — шорты/юбка, длину с ростом не сравниваем
+LENGTH_TOO_SHORT, LENGTH_TOO_LONG = -6, 10  # см от ожидаемой длины
+SHORTS_MAX_LENGTH = 70  # короче — шорты/юбка, длину с ростом не сравниваем
 
 
 def _parse_measurements(m) -> dict:
@@ -222,6 +260,7 @@ def _parse_measurements(m) -> dict:
         return {}
     if isinstance(m, str):
         import json
+
         try:
             return json.loads(m) or {}
         except ValueError:
@@ -238,7 +277,9 @@ def user_waist(user: dict) -> tuple[float | None, bool]:
         return float(user["waist_cm"]), False
     if user.get("hips_cm"):
         g = EQUIV_CHEST[_gender(user)]
-        return float(user["hips_cm"]) + g["hips"] - g["waist"], True   # бёдра 96 → талия 72 (женщины)
+        return float(user["hips_cm"]) + g["hips"] - g[
+            "waist"
+        ], True  # бёдра 96 → талия 72 (женщины)
     return None, True
 
 
@@ -358,7 +399,9 @@ def _measure_assessment(user: dict, m: dict, category: str) -> dict | None:
     return {"verdict": verdict, "notes": notes}
 
 
-def fit_assessment(user: dict | None, size_label: str | None, category: str | None, measurements=None) -> dict:
+def fit_assessment(
+    user: dict | None, size_label: str | None, category: str | None, measurements=None
+) -> dict:
     """
     {"verdict": fits|no|unknown|no_profile, "notes": [...], "estimated": ["S", "M"] | [], "by": "measurements"|"label"}
     Замеры изделия точнее бирки (у винтажа бирки «плавают»), поэтому при наличии замеров решают они.
@@ -384,7 +427,9 @@ def _part(category: str | None) -> str:
     return "bottom" if category == "bottom" else "top"
 
 
-def fit_verdict(user: dict | None, size_label: str | None, category: str | None, measurements=None) -> str:
+def fit_verdict(
+    user: dict | None, size_label: str | None, category: str | None, measurements=None
+) -> str:
     """fits — скорее подойдёт, no — скорее нет, unknown — размер не указан/не понять, no_profile — нет замеров."""
     return fit_assessment(user, size_label, category, measurements)["verdict"]
 
@@ -408,8 +453,21 @@ def _letters_text(letters: list[str]) -> str:
 
 
 def _range_text(values: list) -> str:
+    if not values:
+        return ""
     values = sorted(values)
-    return f"{values[0]}–{values[-1]}" if len(values) > 1 else f"{values[0]}"
+    return f"{values[0]}–{values[-1]}" if len(values) > 1 else str(values[0])
+
+
+def _apparel_size_text(size: dict, *, include_jeans=False) -> str:
+    letters = _letters_text(size["letters"])
+    ranges = [("RU", size["ru"]), ("EU", size["eu"])]
+    if include_jeans:
+        ranges.append(("W", size["w"]))
+    details = ", ".join(f"{scale} {_range_text(values)}" for scale, values in ranges if values)
+    if details:
+        return f"{letters} ({details})" if letters else details
+    return letters
 
 
 def your_size_text(user: dict | None, category: str | None) -> str:
@@ -421,10 +479,12 @@ def your_size_text(user: dict | None, category: str | None) -> str:
     s = sizes["bottom" if category == "bottom" else "top"]
     if not s:
         return ""
-    return f"{_letters_text(s['letters'])} (RU {_range_text(s['ru'])}, EU {_range_text(s['eu'])})"
+    return _apparel_size_text(s)
 
 
-def fit_label(user: dict | None, size_label: str | None, category: str | None, measurements=None) -> str:
+def fit_label(
+    user: dict | None, size_label: str | None, category: str | None, measurements=None
+) -> str:
     """Строка для карточки товара."""
     a = fit_assessment(user, size_label, category, measurements)
     verdict = a["verdict"]
@@ -451,12 +511,9 @@ def profile_sizes_text(user: dict) -> str:
     sizes = profile_sizes(user)
     parts = []
     if sizes["top"]:
-        t = sizes["top"]
-        parts.append(f"верх {_letters_text(t['letters'])} (RU {_range_text(t['ru'])}, EU {_range_text(t['eu'])})")
+        parts.append(f"верх {_apparel_size_text(sizes['top'])}")
     if sizes["bottom"]:
-        b = sizes["bottom"]
-        w = f", W {_range_text(b['w'])}" if b["w"] else ""
-        parts.append(f"низ {_letters_text(b['letters'])} (RU {_range_text(b['ru'])}, EU {_range_text(b['eu'])}{w})")
+        parts.append(f"низ {_apparel_size_text(sizes['bottom'], include_jeans=True)}")
     if sizes["shoes"]:
         parts.append(f"обувь {_num(sizes['shoes']['ru'])}")
     return ", ".join(parts) or "—"

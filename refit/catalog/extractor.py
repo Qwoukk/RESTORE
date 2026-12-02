@@ -3,44 +3,221 @@
 Для MVP — словарь + regex, без ML. Этого достаточно, чтобы проверить
 жизнеспособность идеи; в следующей итерации можно заменить на NER-модель.
 """
+
 import re
+from itertools import pairwise
+
+from refit.catalog.sections import guess_subcategory
 
 # Расширяйте этот список под бренды, которые реально встречаются в ваших каналах.
 # Сначала идут более длинные названия, чтобы "massimo dutti" находилось раньше, чем что-то короткое.
 KNOWN_BRANDS = [
-    "massimo dutti", "pull&bear", "pull and bear", "stone island", "c.p. company", "cp company",
-    "rick owens", "maison margiela", "comme des garcons", "yohji yamamoto", "issey miyake",
-    "acne studios", "our legacy", "the north face", "ralph lauren", "tommy hilfiger",
-    "calvin klein", "levi's", "levis", "dr. martens", "dr martens", "new balance",
-    "vivienne westwood", "off-white", "palm angels", "fear of god", "essentials",
-    "louis vuitton", "dolce&gabbana", "dolce & gabbana", "alexander mcqueen",
-    "zara", "h&m", "bershka", "stradivarius", "mango", "uniqlo", "nike", "adidas",
-    "puma", "reebok", "asics", "converse", "vans", "salomon", "reserved", "cropp",
-    "asos", "cos", "arket", "topshop", "carhartt", "stussy", "stüssy", "supreme",
-    "bape", "kenzo", "diesel", "prada", "miu miu", "gucci", "balenciaga", "dior",
-    "chanel", "versace", "burberry", "moncler", "arc'teryx", "arcteryx", "patagonia",
-    "lacoste", "fred perry", "dickies", "champion", "fila", "kappa", "guess",
-    "polo", "wrangler", "lee", "jordan", "yeezy", "undercover", "kapital",
-    "raf simons", "helmut lang", "jil sander", "loewe", "celine", "bottega veneta",
-    "vetements", "ami paris", "a.p.c.", "apc", "carne bollente", "erd", "enfants riches deprimes",
-    "chrome hearts", "hysteric glamour", "number nine", "evisu", "true religion",
-    "tnf", "cdg",
+    "massimo dutti",
+    "pull&bear",
+    "pull and bear",
+    "stone island",
+    "c.p. company",
+    "cp company",
+    "rick owens",
+    "maison margiela",
+    "comme des garcons",
+    "yohji yamamoto",
+    "issey miyake",
+    "acne studios",
+    "our legacy",
+    "the north face",
+    "ralph lauren",
+    "tommy hilfiger",
+    "calvin klein",
+    "levi's",
+    "levis",
+    "dr. martens",
+    "dr martens",
+    "new balance",
+    "vivienne westwood",
+    "off-white",
+    "palm angels",
+    "fear of god",
+    "essentials",
+    "louis vuitton",
+    "dolce&gabbana",
+    "dolce & gabbana",
+    "alexander mcqueen",
+    "zara",
+    "h&m",
+    "bershka",
+    "stradivarius",
+    "mango",
+    "uniqlo",
+    "nike",
+    "adidas",
+    "puma",
+    "reebok",
+    "asics",
+    "converse",
+    "vans",
+    "salomon",
+    "reserved",
+    "cropp",
+    "asos",
+    "cos",
+    "arket",
+    "topshop",
+    "carhartt",
+    "stussy",
+    "stüssy",
+    "supreme",
+    "bape",
+    "kenzo",
+    "diesel",
+    "prada",
+    "miu miu",
+    "gucci",
+    "balenciaga",
+    "dior",
+    "chanel",
+    "versace",
+    "burberry",
+    "moncler",
+    "arc'teryx",
+    "arcteryx",
+    "patagonia",
+    "lacoste",
+    "fred perry",
+    "dickies",
+    "champion",
+    "fila",
+    "kappa",
+    "guess",
+    "polo",
+    "wrangler",
+    "lee",
+    "jordan",
+    "yeezy",
+    "undercover",
+    "kapital",
+    "raf simons",
+    "helmut lang",
+    "jil sander",
+    "loewe",
+    "celine",
+    "bottega veneta",
+    "vetements",
+    "ami paris",
+    "a.p.c.",
+    "apc",
+    "carne bollente",
+    "erd",
+    "enfants riches deprimes",
+    "chrome hearts",
+    "hysteric glamour",
+    "number nine",
+    "evisu",
+    "true religion",
+    "tnf",
+    "cdg",
     # S1-16: бренды, которые часто встречаются в ресейл-каналах
-    "abercrombie & fitch", "abercrombie", "hollister", "superdry", "g-star raw", "g-star",
-    "esprit", "edc by esprit", "acme de la vie", "adlv", "trussardi", "casablanca", "casa blanca",
-    "valentino", "red valentino", "buffalo london", "lonsdale", "bench", "ed hardy", "mustang",
-    "oakley", "armani", "emporio armani", "armani jeans", "armani exchange", "angel blue",
-    "rocawear", "allsaints", "all saints", "l.g.b.", "lgb", "camp david", "von dutch", "nautica",
-    "umbro", "ellesse", "sergio tacchini", "napapijri", "timberland", "columbia", "quiksilver",
-    "billabong", "ecko unltd", "sean john", "fubu", "avirex", "schott", "alpha industries",
-    "barbour", "belstaff", "hugo boss", "paul & shark", "iceberg", "moschino", "dsquared2",
-    "dsquared", "givenchy", "junya watanabe", "tommy jeans", "gant", "ted baker", "replay",
-    "pepe jeans", "benetton", "gallery dept", "y-3", "maharishi", "a bathing ape", "neighborhood",
-    "wtaps", "visvim", "kith", "palace", "obey", "huf", "thrasher", "volcom", "fucking awesome",
-    "anti social social club", "cav empt", "gosha rubchinskiy", "paccbet", "c2h4", "mastermind",
-    "realtree", "marithe francois girbaud", "girbaud", "vivienne tam", "jean paul gaultier",
-    "dolce&gabbana", "just cavalli", "roberto cavalli", "bikkembergs", "stone island shadow project",
-    "karen millen", "juicy couture", "everlast", "miss sixty", "baby phat", "dkny", "michael kors",
+    "abercrombie & fitch",
+    "abercrombie",
+    "hollister",
+    "superdry",
+    "g-star raw",
+    "g-star",
+    "esprit",
+    "edc by esprit",
+    "acme de la vie",
+    "adlv",
+    "trussardi",
+    "casablanca",
+    "casa blanca",
+    "valentino",
+    "red valentino",
+    "buffalo london",
+    "lonsdale",
+    "bench",
+    "ed hardy",
+    "mustang",
+    "oakley",
+    "armani",
+    "emporio armani",
+    "armani jeans",
+    "armani exchange",
+    "angel blue",
+    "rocawear",
+    "allsaints",
+    "all saints",
+    "l.g.b.",
+    "lgb",
+    "camp david",
+    "von dutch",
+    "nautica",
+    "umbro",
+    "ellesse",
+    "sergio tacchini",
+    "napapijri",
+    "timberland",
+    "columbia",
+    "quiksilver",
+    "billabong",
+    "ecko unltd",
+    "sean john",
+    "fubu",
+    "avirex",
+    "schott",
+    "alpha industries",
+    "barbour",
+    "belstaff",
+    "hugo boss",
+    "paul & shark",
+    "iceberg",
+    "moschino",
+    "dsquared2",
+    "dsquared",
+    "givenchy",
+    "junya watanabe",
+    "tommy jeans",
+    "gant",
+    "ted baker",
+    "replay",
+    "pepe jeans",
+    "benetton",
+    "gallery dept",
+    "y-3",
+    "maharishi",
+    "a bathing ape",
+    "neighborhood",
+    "wtaps",
+    "visvim",
+    "kith",
+    "palace",
+    "obey",
+    "huf",
+    "thrasher",
+    "volcom",
+    "fucking awesome",
+    "anti social social club",
+    "cav empt",
+    "gosha rubchinskiy",
+    "paccbet",
+    "c2h4",
+    "mastermind",
+    "realtree",
+    "marithe francois girbaud",
+    "girbaud",
+    "vivienne tam",
+    "jean paul gaultier",
+    "dolce&gabbana",
+    "just cavalli",
+    "roberto cavalli",
+    "bikkembergs",
+    "stone island shadow project",
+    "karen millen",
+    "juicy couture",
+    "everlast",
+    "miss sixty",
+    "baby phat",
+    "dkny",
+    "michael kors",
 ]
 
 # Буквенные размеры и размеры с явной подписью ("размер 42", "р. 42", "EU 42", "size 32")
@@ -60,13 +237,9 @@ NUMERIC_SIZE_AFTER_PATTERN = re.compile(
 
 # "3 990 ₽", "3990р", "3990 руб", "3990 rub", "цена: 3990"
 _NUMBER = r"(?<![\d.,])(\d{1,3}(?:[ .\u00a0\u202f]\d{3})+|\d{2,7})"
-PRICE_PATTERN = re.compile(
-    _NUMBER + r"\s*(?:руб|р\b|р\.|₽|rub|rur)", re.IGNORECASE
-)
+PRICE_PATTERN = re.compile(_NUMBER + r"\s*(?:руб|р\b|р\.|₽|rub|rur)", re.IGNORECASE)
 PRICE_EMOJI_PATTERN = re.compile(r"📁\s*(\d{1,3}(?:[ .]\d{3})+|\d{3,7})\s*📁")
-PRICE_LABEL_PATTERN = re.compile(
-    r"(?:цена|price|стоимость)\s*[:\-—]?\s*" + _NUMBER, re.IGNORECASE
-)
+PRICE_LABEL_PATTERN = re.compile(r"(?:цена|price|стоимость)\s*[:\-—]?\s*" + _NUMBER, re.IGNORECASE)
 
 
 # Варианты написания одного бренда → каноническое имя (как сохраняется в базе).
@@ -125,11 +298,18 @@ _RU_BRAND_PATTERNS: list | None = None
 def _ru_brand_patterns() -> list:
     global _RU_BRAND_PATTERNS
     if _RU_BRAND_PATTERNS is None:
-        from brands import RUSSIAN_ALIASES  # brands импортирует extractor — поэтому импорт здесь
+        from refit.catalog.brands import (
+            RUSSIAN_ALIASES,  # brands импортирует extractor — поэтому импорт здесь
+        )
 
-        aliases = [(a, b) for a, b in RUSSIAN_ALIASES.items() if len(a) >= 5 and a not in _RU_POST_STOPLIST]
+        aliases = [
+            (a, b) for a, b in RUSSIAN_ALIASES.items() if len(a) >= 5 and a not in _RU_POST_STOPLIST
+        ]
         _RU_BRAND_PATTERNS = [
-            (brand, re.compile(r"(?<![а-яёa-z])" + re.escape(alias) + r"(?![а-яёa-z])", re.IGNORECASE))
+            (
+                brand,
+                re.compile(r"(?<![а-яёa-z])" + re.escape(alias) + r"(?![а-яёa-z])", re.IGNORECASE),
+            )
             for alias, brand in sorted(aliases, key=lambda x: len(x[0]), reverse=True)
         ]
     return _RU_BRAND_PATTERNS
@@ -182,21 +362,27 @@ def _to_int(number: str) -> int | None:
     return int(digits) if digits else None
 
 
-_PRICE_ONLY_LINE = re.compile(r"^\s*" + _NUMBER + r"\s*(?:руб\.?|р\.?|₽|rub|rur)\s*$", re.IGNORECASE)
+_PRICE_ONLY_LINE = re.compile(
+    r"^\s*" + _NUMBER + r"\s*(?:руб\.?|р\.?|₽|rub|rur)\s*$", re.IGNORECASE
+)
 
 
 def extract_price(text: str) -> int | None:
     if not text:
         return None
     # Скидка: две строки подряд «2500₽» / «1999₽» — берём новую (вторую) цену
-    lines = [l for l in text.splitlines() if l.strip()]
-    for first, second in zip(lines, lines[1:]):
+    lines = [line for line in text.splitlines() if line.strip()]
+    for first, second in pairwise(lines):
         m1, m2 = _PRICE_ONLY_LINE.match(first), _PRICE_ONLY_LINE.match(second)
         if m1 and m2:
             old_price, new_price = _to_int(m1.group(1)), _to_int(m2.group(1))
             if old_price and new_price and new_price < old_price:
                 return new_price
-    match = PRICE_PATTERN.search(text) or PRICE_LABEL_PATTERN.search(text) or PRICE_EMOJI_PATTERN.search(text)
+    match = (
+        PRICE_PATTERN.search(text)
+        or PRICE_LABEL_PATTERN.search(text)
+        or PRICE_EMOJI_PATTERN.search(text)
+    )
     return _to_int(match.group(1)) if match else None
 
 
@@ -204,37 +390,190 @@ def extract_price(text: str) -> int | None:
 # Ключи — категории каталога, значения — начала слов (основы), по которым определяем категорию.
 CATEGORY_KEYWORDS = {
     "shoes": [
-        "кроссов", "ботин", "туфл", "сапог", "кед", "сандал", "обув", "лофер", "ботильон",
-        "мокасин", "слипон", "шлепан", "шлёпан", "сланц", "челси", "дерби", "берц", "угги",
-        "сабо", "балетк", "мюли", "сникер", "стельк", "new rock", "flats", "clogs", "mules",
-        "sneaker", "shoe", "boot", "loafer", "sandal", "slides", "trainer",
-        "air max", "air force", "jordan", "yeezy", "dunk",
+        "кроссов",
+        "ботин",
+        "туфл",
+        "сапог",
+        "кед",
+        "сандал",
+        "обув",
+        "лофер",
+        "ботильон",
+        "мокасин",
+        "слипон",
+        "шлепан",
+        "шлёпан",
+        "сланц",
+        "челси",
+        "дерби",
+        "берц",
+        "угги",
+        "сабо",
+        "балетк",
+        "мюли",
+        "сникер",
+        "стельк",
+        "new rock",
+        "flats",
+        "clogs",
+        "mules",
+        "sneaker",
+        "shoe",
+        "boot",
+        "loafer",
+        "sandal",
+        "slides",
+        "trainer",
+        "air max",
+        "air force",
+        "jordan",
+        "yeezy",
+        "dunk",
     ],
     "top": [
-        "свитер", "свитш", "топ", "худи", "кофт", "рубаш", "куртк", "майк", "джемпер",
-        "кардиган", "толстовк", "футболк", "лонгслив", "поло", "пиджак", "жакет", "пальто",
-        "пуховик", "ветровк", "бомбер", "жилет", "блуз", "водолазк", "анорак", "парк",
-        "плащ", "тренч", "дублен", "шуб", "зип", "косух", "курточ", "бомб", "джекет",
-        "тишк", "олимпийк", "джерси", "кофточ", "рубах", "кроп", "адидас",
-        "рукав", "подмых", "подмыш",
-        "raincoat", "jersey", "bomber", "windbreaker", "trench", "fleece",
-        "hoodie", "hoody", "sweater", "sweatshirt", "crewneck", "shirt", "tee", "t-shirt",
-        "jacket", "coat", "longsleeve", "zip", "cardigan", "jumper", "blazer", "vest",
-        "parka", "anorak", "puffer", "knit",
+        "свитер",
+        "свитш",
+        "топ",
+        "худи",
+        "кофт",
+        "рубаш",
+        "куртк",
+        "майк",
+        "джемпер",
+        "кардиган",
+        "толстовк",
+        "футболк",
+        "лонгслив",
+        "поло",
+        "пиджак",
+        "жакет",
+        "пальто",
+        "пуховик",
+        "ветровк",
+        "бомбер",
+        "жилет",
+        "блуз",
+        "водолазк",
+        "анорак",
+        "парк",
+        "плащ",
+        "тренч",
+        "дублен",
+        "шуб",
+        "зип",
+        "косух",
+        "курточ",
+        "бомб",
+        "джекет",
+        "тишк",
+        "олимпийк",
+        "джерси",
+        "кофточ",
+        "рубах",
+        "кроп",
+        "адидас",
+        "рукав",
+        "подмых",
+        "подмыш",
+        "raincoat",
+        "jersey",
+        "bomber",
+        "windbreaker",
+        "trench",
+        "fleece",
+        "hoodie",
+        "hoody",
+        "sweater",
+        "sweatshirt",
+        "crewneck",
+        "shirt",
+        "tee",
+        "t-shirt",
+        "jacket",
+        "coat",
+        "longsleeve",
+        "zip",
+        "cardigan",
+        "jumper",
+        "blazer",
+        "vest",
+        "parka",
+        "anorak",
+        "puffer",
+        "knit",
     ],
     "bottom": [
-        "джинс", "брюк", "юбк", "шорт", "штан", "кюлот", "деним", "легинс", "лосин",
-        "карго", "полупояс", "полуталия", "п/о талии", "шагов", "выход", "посадк",
-        "джогер", "джоггер", "чинос", "бридж", "платье", "комбинезон",
-        "jeans", "denim", "pants", "trousers", "shorts", "skirt", "cargo", "jogger",
-        "chinos", "dress", "sweatpants",
+        "джинс",
+        "брюк",
+        "юбк",
+        "шорт",
+        "штан",
+        "кюлот",
+        "деним",
+        "легинс",
+        "лосин",
+        "карго",
+        "полупояс",
+        "полуталия",
+        "п/о талии",
+        "шагов",
+        "выход",
+        "посадк",
+        "джогер",
+        "джоггер",
+        "чинос",
+        "бридж",
+        "платье",
+        "комбинезон",
+        "jeans",
+        "denim",
+        "pants",
+        "trousers",
+        "shorts",
+        "skirt",
+        "cargo",
+        "jogger",
+        "chinos",
+        "dress",
+        "sweatpants",
     ],
     "accessories": [
-        "сумк", "рюкзак", "кепк", "шапк", "панам", "ремень", "ремн", "очки", "кошел",
-        "шарф", "перчат", "бейсболк", "часы", "кольц", "цепь", "цепоч", "серьг", "браслет",
-        "носк", "украшен", "подвес",
-        "bag", "backpack", "cap", "beanie", "belt", "wallet", "scarf", "glasses",
-        "sunglasses", "ring", "chain", "necklace", "bracelet", "hat", "socks",
+        "сумк",
+        "рюкзак",
+        "кепк",
+        "шапк",
+        "панам",
+        "ремень",
+        "ремн",
+        "очки",
+        "кошел",
+        "шарф",
+        "перчат",
+        "бейсболк",
+        "часы",
+        "кольц",
+        "цепь",
+        "цепоч",
+        "серьг",
+        "браслет",
+        "носк",
+        "украшен",
+        "подвес",
+        "bag",
+        "backpack",
+        "cap",
+        "beanie",
+        "belt",
+        "wallet",
+        "scarf",
+        "glasses",
+        "sunglasses",
+        "ring",
+        "chain",
+        "necklace",
+        "bracelet",
+        "hat",
+        "socks",
     ],
 }
 
@@ -274,7 +613,7 @@ SOLD_PATTERNS = [
     r"\bsold(?:\s*out)?\b",
     r"(?<!\w)продан(?:о|а|ы|ные|ная|ное)?(?!\w)",
     r"(?<!\w)проданн\w*",
-    r"(?<!\w)забрал[аи]?(?!\w)",          # "кто-то забрал быстрее тебя", "уже забрали"
+    r"(?<!\w)забрал[аи]?(?!\w)",  # "кто-то забрал быстрее тебя", "уже забрали"
     r"(?<!\w)успел[аи]?\s+(?:купить|забрать)",  # "кто-то успел купить быстрее тебя"
     r"(?<!\w)не\s*актуальн\w*",
     r"(?<!\w)неактуальн\w*",
@@ -285,7 +624,7 @@ SOLD_PATTERNS = [
 ]
 _SOLD_RE = re.compile("|".join(SOLD_PATTERNS), re.IGNORECASE)
 # Пункт списка в подборке: "1. ...", "2) ..."
-_LIST_ITEM_RE = re.compile(r"^\s*\d{1,2}\s*[.)]\s*")
+_LIST_ITEM_RE = re.compile(r"^[^\S\n]*\d{1,2}[^\S\n]*[.)][^\S\n]*", re.MULTILINE)
 
 
 def is_sold(text: str) -> bool:
@@ -294,14 +633,33 @@ def is_sold(text: str) -> bool:
     В подборках ("1. M 2000₽ / 2. Продано") пост остаётся в каталоге,
     пока в нём есть хотя бы одна не проданная позиция с ценой.
     """
-    if not text or not _SOLD_RE.search(text):
+    text = re.sub(
+        r"(?<!\w)не\s+продан[аоы]?(?!\w)|\bnot\s+sold\b", "", text or "", flags=re.IGNORECASE
+    )
+    if not _SOLD_RE.search(text):
         return False
-    lines = [l for l in text.splitlines() if l.strip()]
-    list_items = [l for l in lines if _LIST_ITEM_RE.match(l)]
-    if len(list_items) >= 2:
-        for line in list_items:
-            if not _SOLD_RE.search(line) and (PRICE_PATTERN.search(line) or re.search(r"\d{3,}", line)):
-                return False
+    items = list(_LIST_ITEM_RE.finditer(text))
+    if len(items) < 2:
+        return True
+    if _SOLD_RE.search(text[: items[0].start()]):
+        return True
+    if any(
+        re.fullmatch(
+            r"[\W_]*(?:(?:вс[её](?:\s+(?:вещи|позиции|товары))?|товар|вещь)\s+)?"
+            r"(?:продан[аоы]?|sold(?:\s+out)?)[\W_]*",
+            line,
+            re.IGNORECASE,
+        )
+        for line in text[items[-1].end() :].splitlines()[1:]
+    ):
+        return True
+    for index, item in enumerate(items):
+        end = items[index + 1].start() if index + 1 < len(items) else len(text)
+        block = text[item.end() : end]
+        if not _SOLD_RE.search(block) and (
+            PRICE_PATTERN.search(block) or re.search(r"\d{3,}", block)
+        ):
+            return False
     return True
 
 
@@ -328,15 +686,20 @@ CONDITIONS = {
 _CONDITION_WORDS = [
     ("above_mid", r"above\s*(?:mid|average)|выше\s+среднего"),
     ("on_photos", r"on\s*photos?|see\s*photos?|по\s+фото|на\s+фото"),
-    ("perfect", r"perfect|ideal|идеальн\w*|new\s+with\s+tags|nwt|нов(?:ое|ая|ые|ый)|с\s+бирк\w*|deadstock"),
+    (
+        "perfect",
+        r"perfect|ideal|идеальн\w*|new\s+with\s+tags|nwt|нов(?:ое|ая|ые|ый)|с\s+бирк\w*|deadstock",
+    ),
     ("excellent", r"excellent|отличн\w*|без\s+дефектов"),
     ("great", r"great|очень\s+хорош\w*"),
     ("good", r"good|хорош\w*"),
     ("mid", r"mid|average|средн\w*|так\s+себе"),
     ("bad", r"bad|плох\w*"),
 ]
-_CONDITION_WORD_RES = [(k, re.compile(r"(?<![A-Za-zА-Яа-яЁё])(?:" + p + r")(?![A-Za-zА-Яа-яЁё])", re.IGNORECASE))
-                       for k, p in _CONDITION_WORDS]
+_CONDITION_WORD_RES = [
+    (k, re.compile(r"(?<![A-Za-zА-Яа-яЁё])(?:" + p + r")(?![A-Za-zА-Яа-яЁё])", re.IGNORECASE))
+    for k, p in _CONDITION_WORDS
+]
 # Строка, в которой речь о состоянии: "cond great", "condition: 9/10", "состояние: отличное", "📊 good"
 _CONDITION_CONTEXT_RE = re.compile(r"📊|\bcond(?:ition)?\b|состояни\w*|\bсост\.", re.IGNORECASE)
 # "9/10", "9,5/10", "9.5 из 10"
@@ -377,8 +740,8 @@ def extract_condition(text: str) -> dict:
     if not text:
         return result
 
-    lines = [l.strip() for l in text.splitlines() if l.strip()]
-    context_lines = [l for l in lines if _CONDITION_CONTEXT_RE.search(l)]
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    context_lines = [line for line in lines if _CONDITION_CONTEXT_RE.search(line)]
 
     # 1. Числовая оценка: "9/10 cond", "состояние 8,5/10" (сначала в строках про состояние)
     for line in context_lines + lines:
@@ -426,11 +789,13 @@ def format_condition(condition: str | None, score: float | None = None) -> str:
 
 def extract_all(text: str) -> dict:
     condition = extract_condition(text)
+    category = guess_category(text)
     fields = {
         "brand": extract_brand(text),
         "size_label": extract_size(text),
         "price": extract_price(text),
-        "category": guess_category(text),
+        "category": category,
+        "subcategory": guess_subcategory(text, category),
         "condition": condition["condition"],
         "condition_score": condition["score"],
         "is_sold": is_sold(text),
@@ -462,10 +827,18 @@ _MEASURE_KEYS = [
     ("sleeve", r"(?:длина\s+)?рукав(?:а)?", "length"),
     ("inseam", r"(?:длина\s+по\s+)?(?:шаговый|шагов\w*|шаг|внутренн\w+\s+шв\w*)", "length"),
     ("rise", r"(?:высота\s+)?посадк[аи]|подъ[её]м", "length"),
-    ("length", r"длина(?:\s+(?:изделия|штанов|брюк|джинс\w*|по\s+спин\w*|по\s+боку|по\s+внешн\w+\s+шв\w*))?", "length"),
+    (
+        "length",
+        r"длина(?:\s+(?:изделия|штанов|брюк|джинс\w*|по\s+спин\w*|по\s+боку|по\s+внешн\w+\s+шв\w*))?",
+        "length",
+    ),
     ("shoulders", r"плеч[иа]|ширина\s+плеч", "length"),
-    ("chest", r"ширина(?:\s+по\s+груди)?|пог|п/о\s*груди|полуобхват\s+груди|подмых\w*|подмыш\w*"
-              r"|от\s+подмыш\w+\s+до\s+подмыш\w+|грудь", "half"),
+    (
+        "chest",
+        r"ширина(?:\s+по\s+груди)?|пог|п/о\s*груди|полуобхват\s+груди|подмых\w*|подмыш\w*"
+        r"|от\s+подмыш\w+\s+до\s+подмыш\w+|грудь",
+        "half",
+    ),
     ("waist", r"полуталия|полупояс|пп|пот|п/о\s*тали[ия]|полуобхват\s+талии|талия|пояс", "auto"),
     ("hips", r"поб|п/о\s*б[её]дер|полуобхват\s+б[её]дер|б[её]дра", "auto"),
     ("thigh", r"б[её]дро|ширина\s+бедра", "length"),
@@ -474,25 +847,52 @@ _MEASURE_KEYS = [
 _HALF_KEYS = {"полуталия", "полупояс", "пп", "пот", "поб"}
 # «длина 60», «Длина - 103см», «п/о талии-42», а также «68 длина»
 _MEASURE_LINE_RES = [
-    (key, kind, re.compile(r"(?<![\w/])(" + pattern + r")\s*[:\-–—=]?\s*" + _MEASURE_NUM + r"\s*(?:см|cm)?",
-                           re.IGNORECASE))
+    (
+        key,
+        kind,
+        re.compile(
+            r"(?<![\w/])(" + pattern + r")\s*[:\-–—=]?\s*" + _MEASURE_NUM + r"\s*(?:см|cm)?",
+            re.IGNORECASE,
+        ),
+    )
     for key, pattern, kind in _MEASURE_KEYS
 ]
 _MEASURE_BEFORE_RES = [
-    (key, kind, re.compile(r"(?<![\d.,])" + _MEASURE_NUM + r"\s*(?:см|cm)?\s+(" + pattern + r")(?![\w])",
-                           re.IGNORECASE))
-    for key, pattern, kind in _MEASURE_KEYS if key in ("length", "chest")
+    (
+        key,
+        kind,
+        re.compile(
+            r"(?<![\d.,])" + _MEASURE_NUM + r"\s*(?:см|cm)?\s+(" + pattern + r")(?![\w])",
+            re.IGNORECASE,
+        ),
+    )
+    for key, pattern, kind in _MEASURE_KEYS
+    if key in ("length", "chest")
 ]
-_STRETCH_RE = re.compile(r"тян\w*|стрейч|stretch|эластичн\w*|резинк\w*|затян\w*|утяжк\w*|регулир\w*|кулиск\w*",
-                         re.IGNORECASE)
-_ANY_WAIST_RE = re.compile(r"(?:талия|пояс)\s*[:\-–—]?\s*(?:любая|на\s+резинке|резинка)", re.IGNORECASE)
-_OUTERWEAR_RE = re.compile(r"куртк|пальто|пуховик|парк[аи]|бомбер|ветровк|плащ|тренч|анорак|jacket|coat|parka|puffer",
-                           re.IGNORECASE)
+_STRETCH_RE = re.compile(
+    r"тян\w*|стрейч|stretch|эластичн\w*|резинк\w*|затян\w*|утяжк\w*|регулир\w*|кулиск\w*",
+    re.IGNORECASE,
+)
+_ANY_WAIST_RE = re.compile(
+    r"(?:талия|пояс)\s*[:\-–—]?\s*(?:любая|на\s+резинке|резинка)", re.IGNORECASE
+)
+_OUTERWEAR_RE = re.compile(
+    r"куртк|пальто|пуховик|парк[аи]|бомбер|ветровк|плащ|тренч|анорак|jacket|coat|parka|puffer",
+    re.IGNORECASE,
+)
 # Пределы правдоподобных значений полного обхвата / длины, см
 _MEASURE_LIMITS = {
-    "chest": (60, 180), "waist": (50, 160), "hips": (70, 180), "length": (15, 150),
-    "sleeve": (15, 100), "inseam": (40, 110), "rise": (15, 45), "shoulders": (30, 70),
-    "thigh": (15, 50), "leg_opening": (10, 60), "insole": (18, 33),
+    "chest": (60, 180),
+    "waist": (50, 160),
+    "hips": (70, 180),
+    "length": (15, 150),
+    "sleeve": (15, 100),
+    "inseam": (40, 110),
+    "rise": (15, 45),
+    "shoulders": (30, 70),
+    "thigh": (15, 50),
+    "leg_opening": (10, 60),
+    "insole": (18, 33),
 }
 
 
@@ -564,9 +964,17 @@ def extract_measurements(text: str) -> dict:
 
 
 _MEASURE_TITLES = [
-    ("length", "длина"), ("chest", "грудь"), ("shoulders", "плечи"), ("sleeve", "рукав"),
-    ("waist", "талия"), ("hips", "бёдра"), ("thigh", "бедро"), ("rise", "посадка"),
-    ("inseam", "шаговый"), ("leg_opening", "выход"), ("insole", "стелька"),
+    ("length", "длина"),
+    ("chest", "грудь"),
+    ("shoulders", "плечи"),
+    ("sleeve", "рукав"),
+    ("waist", "талия"),
+    ("hips", "бёдра"),
+    ("thigh", "бедро"),
+    ("rise", "посадка"),
+    ("inseam", "шаговый"),
+    ("leg_opening", "выход"),
+    ("insole", "стелька"),
 ]
 
 

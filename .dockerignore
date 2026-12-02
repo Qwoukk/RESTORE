@@ -1,0 +1,7 @@
+**
+!Dockerfile
+!requirements.txt
+!refit/
+!refit/**
+**/__pycache__
+**/*.pyc

@@ -8,9 +8,10 @@
   3. категория поста входит в выбранные категории (если пользователь их выбрал);
   4. вещь «скорее подойдёт» по замерам профиля (замеры изделия важнее бирки, см. sizing.py).
 """
-from brands import split_brands
-from extractor import canonical_brand
-from sizing import FITS, NO_PROFILE, fit_verdict, has_size_info
+
+from refit.catalog.brands import split_brands
+from refit.catalog.extractor import canonical_brand
+from refit.catalog.sizing import FITS, NO_PROFILE, fit_verdict, has_size_info
 
 SIZE_OPTIONAL_CATEGORIES = {"accessories"}
 
@@ -21,11 +22,17 @@ def is_structured(fields: dict) -> bool:
         return False
     if fields.get("category") in SIZE_OPTIONAL_CATEGORIES:
         return True
-    return has_size_info(fields.get("size_label"), fields.get("measurements"), fields.get("category"))
+    return has_size_info(
+        fields.get("size_label"), fields.get("measurements"), fields.get("category")
+    )
 
 
 def user_categories(user: dict) -> set[str]:
     return {c.strip() for c in (user.get("categories") or "").split(",") if c.strip()}
+
+
+def category_selected(selected: set[str], category: str, subcategory: str | None) -> bool:
+    return not selected or category in selected or f"{category}-{subcategory}" in selected
 
 
 def match_reason(user: dict, post: dict) -> str | None:
@@ -43,7 +50,7 @@ def match_reason(user: dict, post: dict) -> str | None:
         return "brand"
     categories = user_categories(user)
     category = post.get("category") or "other"
-    if categories and category not in categories:
+    if not category_selected(categories, category, post.get("subcategory")):
         return "category"
     if category in SIZE_OPTIONAL_CATEGORIES:
         return None

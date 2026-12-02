@@ -1,18 +1,19 @@
 """
-Метрики MVP: команда /stats для админа (S1-13) и отчёт по пилоту (S1-18, pilot_report.py).
+Метрики для команды /stats.
 
-Все цифры считаются запросами к refit.db: users, posts, notified, feedback, events.
+Все цифры считаются запросами к базе данных: users, posts, notified, feedback, events.
 """
-import time
-from datetime import datetime
 
-import database as db
+import time
+from datetime import UTC, date, datetime, timedelta
+
+from refit.storage import database as db
 
 # Состояние слушателя каналов: обновляет listener.py, читают /stats и алерты
 LISTENER_STATUS = {
     "connected": False,
-    "since": None,          # time.time() последней смены состояния
-    "last_post_at": None,   # time.time() последнего нового поста
+    "since": None,  # time.time() последней смены состояния
+    "last_post_at": None,  # time.time() последнего нового поста
     "channels": 0,
 }
 
@@ -33,7 +34,10 @@ def _pct(part: int, whole: int) -> str:
 
 
 def _since_clause(column: str, days: int | None) -> str:
-    return f" AND {column} >= datetime('now', '-{int(days)} days')" if days else ""
+    if not days:
+        return ""
+    cutoff = datetime.now(UTC) - timedelta(days=days)
+    return f" AND {column} >= '{cutoff:%Y-%m-%d %H:%M:%S}'"
 
 
 def collect_stats(days: int | None = None) -> dict:
@@ -41,24 +45,37 @@ def collect_stats(days: int | None = None) -> dict:
     db.ensure_db()
     s: dict = {}
     with db.get_connection() as conn:
-        q = lambda sql, *a: conn.execute(sql, a).fetchone()[0] or 0  # noqa: E731
+
+        def q(sql, *args):
+            return conn.execute(f"SELECT ({sql}) AS total", args).fetchone()["total"] or 0
 
         s["users_total"] = q("SELECT COUNT(*) FROM users")
-        s["users_profile"] = q("SELECT COUNT(*) FROM users WHERE brands IS NOT NULL AND brands != ''")
+        s["users_profile"] = q(
+            "SELECT COUNT(*) FROM users WHERE brands IS NOT NULL AND brands != ''"
+        )
         s["users_notify_on"] = q(
-            "SELECT COUNT(*) FROM users WHERE brands IS NOT NULL AND COALESCE(notify_enabled, 1) = 1")
-        s["users_new"] = q("SELECT COUNT(*) FROM users WHERE 1=1" + _since_clause("created_at", days))
+            "SELECT COUNT(*) FROM users WHERE brands IS NOT NULL AND COALESCE(notify_enabled, 1) = 1"
+        )
+        s["users_new"] = q(
+            "SELECT COUNT(*) FROM users WHERE 1=1" + _since_clause("created_at", days)
+        )
 
         avail = f"FROM posts WHERE {db.CATALOG_FILTER}"
         s["posts_available"] = q(f"SELECT COUNT(*) {avail}")
         s["posts_brand"] = q(f"SELECT COUNT(*) {avail} AND brand IS NOT NULL")
         s["posts_size_label"] = q(f"SELECT COUNT(*) {avail} AND size_label IS NOT NULL")
-        s["posts_size_any"] = q(f"SELECT COUNT(*) {avail} AND (size_label IS NOT NULL OR measurements IS NOT NULL)")
+        s["posts_size_any"] = q(
+            f"SELECT COUNT(*) {avail} AND (size_label IS NOT NULL OR measurements IS NOT NULL)"
+        )
         s["posts_structured"] = q(f"SELECT COUNT(*) {avail} AND is_structured = 1")
-        s["posts_new"] = q("SELECT COUNT(*) FROM posts WHERE 1=1" + _since_clause("created_at", days))
+        s["posts_new"] = q(
+            "SELECT COUNT(*) FROM posts WHERE 1=1" + _since_clause("created_at", days)
+        )
 
-        s["channels"] = [dict(r) for r in conn.execute(
-            f"""
+        s["channels"] = [
+            dict(r)
+            for r in conn.execute(
+                """
             SELECT c.username, c.is_active, c.last_error,
                    SUM(CASE WHEN COALESCE(p.status, 'available') = 'available'
                              AND COALESCE(p.is_product, 1) = 1 AND p.id IS NOT NULL THEN 1 ELSE 0 END) AS available,
@@ -68,36 +85,63 @@ def collect_stats(days: int | None = None) -> dict:
                              AND COALESCE(p.is_product, 1) = 1 THEN 1 ELSE 0 END) AS structured
             FROM channels c LEFT JOIN posts p ON lower(p.channel_username) = lower(c.username)
             GROUP BY c.id ORDER BY c.is_active DESC, available DESC
-            """).fetchall()]
+            """
+            ).fetchall()
+        ]
 
-        s["notified_total"] = q("SELECT COUNT(*) FROM notified WHERE 1=1" + _since_clause("notified_at", days))
-        s["notified_today"] = q("SELECT COUNT(*) FROM notified WHERE notified_at >= date('now', 'localtime')")
+        s["notified_total"] = q(
+            "SELECT COUNT(*) FROM notified WHERE 1=1" + _since_clause("notified_at", days)
+        )
+        s["notified_today"] = q(
+            "SELECT COUNT(*) FROM notified WHERE notified_at >= ?", date.today().isoformat()
+        )
         s["notified_users"] = q(
-            "SELECT COUNT(DISTINCT user_telegram_id) FROM notified WHERE 1=1" + _since_clause("notified_at", days))
+            "SELECT COUNT(DISTINCT user_telegram_id) FROM notified WHERE 1=1"
+            + _since_clause("notified_at", days)
+        )
 
-        s["feedback"] = {r["verdict"]: r["n"] for r in conn.execute(
-            "SELECT verdict, COUNT(*) AS n FROM feedback WHERE 1=1" + _since_clause("created_at", days)
-            + " GROUP BY verdict").fetchall()}
+        s["feedback"] = {
+            r["verdict"]: r["n"]
+            for r in conn.execute(
+                "SELECT verdict, COUNT(*) AS n FROM feedback WHERE 1=1"
+                + _since_clause("created_at", days)
+                + " GROUP BY verdict"
+            ).fetchall()
+        }
 
         ev = _since_clause("created_at", days)
-        s["events"] = {r["event"]: r["n"] for r in conn.execute(
-            "SELECT event, COUNT(*) AS n FROM events WHERE 1=1" + ev + " GROUP BY event").fetchall()}
+        s["events"] = {
+            r["event"]: r["n"]
+            for r in conn.execute(
+                "SELECT event, COUNT(*) AS n FROM events WHERE 1=1" + ev + " GROUP BY event"
+            ).fetchall()
+        }
         s["active_users"] = q("SELECT COUNT(DISTINCT user_telegram_id) FROM events WHERE 1=1" + ev)
         # Конверсия «уведомление → переход»: уведомления, по которым нажали «К продавцу»
         s["notify_clicked"] = q(
             "SELECT COUNT(*) FROM (SELECT DISTINCT user_telegram_id, post_id FROM events "
-            "WHERE event = 'click' AND source = 'notification'" + ev + ")")
+            "WHERE event = 'click' AND source = 'notification'" + ev + ") AS clicks"
+        )
         s["notify_sent_events"] = q("SELECT COUNT(*) FROM events WHERE event = 'notify'" + ev)
         s["catalog_clicked"] = q(
             "SELECT COUNT(*) FROM (SELECT DISTINCT user_telegram_id, post_id FROM events "
-            "WHERE event = 'click' AND source IN ('catalog', 'favorites')" + ev + ")")
+            "WHERE event = 'click' AND source IN ('catalog', 'favorites')" + ev + ") AS clicks"
+        )
         s["card_views"] = s["events"].get("card_view", 0)
 
-        s["top_brands"] = [(r["brand"], r["n"]) for r in conn.execute(
-            f"SELECT brand, COUNT(*) AS n {avail} AND brand IS NOT NULL GROUP BY brand ORDER BY n DESC LIMIT 5")]
-        s["fav_brands"] = [(r["brand"], r["n"]) for r in conn.execute(
-            "SELECT p.brand, COUNT(*) AS n FROM favorites f JOIN posts p ON p.id = f.post_id "
-            "WHERE p.brand IS NOT NULL GROUP BY p.brand ORDER BY n DESC LIMIT 5")]
+        s["top_brands"] = [
+            (r["brand"], r["n"])
+            for r in conn.execute(
+                f"SELECT brand, COUNT(*) AS n {avail} AND brand IS NOT NULL GROUP BY brand ORDER BY n DESC LIMIT 5"
+            )
+        ]
+        s["fav_brands"] = [
+            (r["brand"], r["n"])
+            for r in conn.execute(
+                "SELECT p.brand, COUNT(*) AS n FROM favorites f JOIN posts p ON p.id = f.post_id "
+                "WHERE p.brand IS NOT NULL GROUP BY p.brand ORDER BY n DESC LIMIT 5"
+            )
+        ]
     s["days"] = days
     return s
 
@@ -135,7 +179,9 @@ def format_stats(s: dict) -> str:
     for ch in s["channels"]:
         mark = "" if ch["is_active"] else " — выключен"
         err = f" ⚠️ {ch['last_error']}" if ch.get("last_error") else ""
-        lines.append(f"  @{ch['username']}: {ch['available'] or 0} / {ch['with_brand'] or 0}{mark}{err}")
+        lines.append(
+            f"  @{ch['username']}: {ch['available'] or 0} / {ch['with_brand'] or 0}{mark}{err}"
+        )
     lines += [
         "",
         f"🔔 Уведомлений: всего {s['notified_total']}, сегодня {s['notified_today']}, "
