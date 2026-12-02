@@ -1,0 +1,931 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Reconsul — документация кода</title>
+<style>body{max-width:65rem;margin:2rem auto;padding:0 1rem}pre{white-space:pre-wrap;overflow-wrap:anywhere}</style>
+</head>
+<body>
+<h1>Документация кода Reconsul</h1>
+<p>Сформировано автоматически из исходных файлов Python. Для каждого модуля указаны классы, функции, сигнатуры и строки исходника.</p>
+<h2>Модули</h2>
+<ul>
+<li><a href="#refit.__init__">refit.__init__</a></li>
+<li><a href="#refit.__main__">refit.__main__</a></li>
+<li><a href="#refit.app">refit.app</a></li>
+<li><a href="#refit.catalog.__init__">refit.catalog.__init__</a></li>
+<li><a href="#refit.catalog.brands">refit.catalog.brands</a></li>
+<li><a href="#refit.catalog.extractor">refit.catalog.extractor</a></li>
+<li><a href="#refit.catalog.matching">refit.catalog.matching</a></li>
+<li><a href="#refit.catalog.sections">refit.catalog.sections</a></li>
+<li><a href="#refit.catalog.sizing">refit.catalog.sizing</a></li>
+<li><a href="#refit.stats">refit.stats</a></li>
+<li><a href="#refit.storage.__init__">refit.storage.__init__</a></li>
+<li><a href="#refit.storage.database">refit.storage.database</a></li>
+<li><a href="#refit.storage.seller_schema">refit.storage.seller_schema</a></li>
+<li><a href="#refit.storage.seller_store">refit.storage.seller_store</a></li>
+<li><a href="#refit.telegram.__init__">refit.telegram.__init__</a></li>
+<li><a href="#refit.telegram.bot">refit.telegram.bot</a></li>
+<li><a href="#refit.telegram.fsm_storage">refit.telegram.fsm_storage</a></li>
+<li><a href="#refit.telegram.listener">refit.telegram.listener</a></li>
+<li><a href="#refit.telegram.seller">refit.telegram.seller</a></li>
+<li><a href="#refit.telegram.subscriptions">refit.telegram.subscriptions</a></li>
+</ul>
+<h2 id="refit.__init__">refit.__init__</h2>
+<p>Файл <code>refit/__init__.py</code></p>
+<pre>Telegram-бот ReFit.</pre>
+<h2 id="refit.__main__">refit.__main__</h2>
+<p>Файл <code>refit/__main__.py</code></p>
+<h2 id="refit.app">refit.app</h2>
+<p>Файл <code>refit/app.py</code></p>
+<pre>Точка входа: запускает бот (диалог с пользователем) и слушатель каналов
+(Telethon) одновременно в одном event loop.
+
+Запуск: python -m refit</pre>
+<h3><code>async def listener_with_retries(bot, client=None)</code></h3>
+<p>Строка 28</p>
+<pre>Чтение каналов. Если подключиться к Telegram не получилось (прокси заблокирован,
+пропал интернет) — бот продолжает работать, а сюда раз в минуту пробуем снова.</pre>
+<h3><code>async def main()</code></h3>
+<p>Строка 72</p>
+<h3><code>def run()</code></h3>
+<p>Строка 101</p>
+<h2 id="refit.catalog.__init__">refit.catalog.__init__</h2>
+<p>Файл <code>refit/catalog/__init__.py</code></p>
+<h2 id="refit.catalog.brands">refit.catalog.brands</h2>
+<p>Файл <code>refit/catalog/brands.py</code></p>
+<pre>Нормализация брендов, которые пользователь вводит в профиле (S1-03).
+
+Бренды в профиле приводятся к тем же каноническим именам, что и бренды,
+извлечённые из постов (extractor.KNOWN_BRANDS + BRAND_ALIASES). Иначе опечатка
+или русское написание («левис», «Levis») ломает мэтчинг.
+
+Порядок распознавания одного введённого бренда:
+1. точное совпадение со словарём или алиасом (латиница, без учёта регистра);
+2. русское написание из RUSSIAN_ALIASES («найк», «стоник»);
+3. похожее написание (опечатка) — difflib, порог FUZZY_CUTOFF;
+4. иначе бренд сохраняется как есть, а пользователю показывается предупреждение.</pre>
+<h3><code>def display_brand(brand: str | None) -&gt; str</code></h3>
+<p>Строка 163</p>
+<h3><code>def is_known_brand(brand: str) -&gt; bool</code></h3>
+<p>Строка 170</p>
+<h3><code>def normalize_brand(raw: str) -&gt; tuple[str | None, str]</code></h3>
+<p>Строка 174</p>
+<pre>Возвращает (бренд, как_распознан): как_распознан ∈ exact | russian | typo | unknown.
+Для unknown возвращается очищенный ввод в нижнем регистре.</pre>
+<h3><code>def parse_brands(text: str) -&gt; dict</code></h3>
+<p>Строка 200</p>
+<pre>Разбирает строку «Zara, левис, Stne Island, MyLocalBrand».
+Возвращает {&quot;brands&quot;: [...канонические без повторов...],
+            &quot;corrected&quot;: [(ввод, бренд)], &quot;unknown&quot;: [ввод]}.</pre>
+<h3><code>def split_brands(stored: str | None) -&gt; list[str]</code></h3>
+<p>Строка 223</p>
+<pre>Бренды из колонки users.brands (через запятую) → список канонических имён.</pre>
+<h2 id="refit.catalog.extractor">refit.catalog.extractor</h2>
+<p>Файл <code>refit/catalog/extractor.py</code></p>
+<pre>Простое извлечение бренда / размера / цены / категории из текста поста.
+Для MVP — словарь + regex, без ML. Этого достаточно, чтобы проверить
+жизнеспособность идеи; в следующей итерации можно заменить на NER-модель.</pre>
+<h3><code>def canonical_brand(brand: str | None) -&gt; str | None</code></h3>
+<p>Строка 277</p>
+<h3><code>def _brand_regex(brand: str) -&gt; re.Pattern</code></h3>
+<p>Строка 284</p>
+<h3><code>def _ru_brand_patterns() -&gt; list</code></h3>
+<p>Строка 298</p>
+<h3><code>def extract_brand(text: str) -&gt; str | None</code></h3>
+<p>Строка 318</p>
+<h3><code>def extract_size(text: str) -&gt; str | None</code></h3>
+<p>Строка 344</p>
+<h3><code>def _to_int(number: str) -&gt; int | None</code></h3>
+<p>Строка 360</p>
+<h3><code>def extract_price(text: str) -&gt; int | None</code></h3>
+<p>Строка 370</p>
+<h3><code>def guess_category(text: str) -&gt; str</code></h3>
+<p>Строка 594</p>
+<pre>Возвращает top / bottom / shoes / accessories, либо &#x27;other&#x27;, если не удалось понять.</pre>
+<h3><code>def is_sold(text: str) -&gt; bool</code></h3>
+<p>Строка 630</p>
+<pre>True, если вещь помечена как проданная / неактуальная / в брони.
+В подборках (&quot;1. M 2000₽ / 2. Продано&quot;) пост остаётся в каталоге,
+пока в нём есть хотя бы одна не проданная позиция с ценой.</pre>
+<h3><code>def is_product_text(text: str) -&gt; bool</code></h3>
+<p>Строка 666</p>
+<pre>Отсекает посты без текста (например, просто «✖️») — их нельзя показать в каталоге.</pre>
+<h3><code>def _grade_from_score(score: float) -&gt; str</code></h3>
+<p>Строка 709</p>
+<h3><code>def _find_grade(fragment: str) -&gt; str | None</code></h3>
+<p>Строка 725</p>
+<h3><code>def extract_condition(text: str) -&gt; dict</code></h3>
+<p>Строка 734</p>
+<pre>Возвращает {&quot;condition&quot;: ключ из CONDITIONS или None, &quot;score&quot;: float|None, &quot;raw&quot;: исходная строка}.
+None — про состояние в посте ничего нет; &quot;unknown&quot; — слово «состояние» есть, а оценки нет.</pre>
+<h3><code>def format_condition(condition: str | None, score: float | None=None) -&gt; str</code></h3>
+<p>Строка 777</p>
+<pre>Текст для карточки: «great — очень хорошее, ... (8–9/10)».</pre>
+<h3><code>def extract_all(text: str) -&gt; dict</code></h3>
+<p>Строка 790</p>
+<h3><code>def _to_float(value: str | None) -&gt; float | None</code></h3>
+<p>Строка 899</p>
+<h3><code>def _full_girth(key: str, label: str, kind: str, value: float) -&gt; float</code></h3>
+<p>Строка 903</p>
+<h3><code>def extract_measurements(text: str) -&gt; dict</code></h3>
+<p>Строка 916</p>
+<pre>Замеры изделия из текста поста. Обхваты (chest, waist, hips) — ПОЛНЫЕ, в см
+(полуобхваты из поста умножены на 2); длины — как в посте.
+Для диапазона «талия 39-45 (тянется)» дополнительно waist_max.
+Флаги: stretch — тянется / на резинке / можно затянуть; any_waist — «талия любая»;
+outerwear — верхняя одежда (у неё больше свободы по груди).</pre>
+<h3><code>def format_measurements(m: dict | None) -&gt; str</code></h3>
+<p>Строка 981</p>
+<pre>«длина 60, грудь 96 (обхват)» — для карточки.</pre>
+<h2 id="refit.catalog.matching">refit.catalog.matching</h2>
+<p>Файл <code>refit/catalog/matching.py</code></p>
+<pre>Сопоставление объявлений с профилями покупателей (процесс 4, S1-07, S1-09).
+
+Пост уходит пользователю в уведомлении, только если:
+  1. пост структурирован: распознан бренд и размер — по бирке или по замерам изделия
+     (у аксессуаров размер не обязателен);
+  2. бренд поста совпадает с одним из брендов профиля (канонические имена, не подстрока);
+  3. категория поста входит в выбранные категории (если пользователь их выбрал);
+  4. вещь «скорее подойдёт» по замерам профиля (замеры изделия важнее бирки, см. sizing.py).</pre>
+<h3><code>def is_structured(fields: dict) -&gt; bool</code></h3>
+<p>Строка 19</p>
+<pre>Бренд и размер (бирка или замеры изделия) распознаны → пост участвует в автомэтчинге.</pre>
+<h3><code>def user_categories(user: dict) -&gt; set[str]</code></h3>
+<p>Строка 30</p>
+<h3><code>def category_selected(selected: set[str], category: str, subcategory: str | None) -&gt; bool</code></h3>
+<p>Строка 34</p>
+<h3><code>def match_reason(user: dict, post: dict) -&gt; str | None</code></h3>
+<p>Строка 38</p>
+<pre>None — подходит; иначе короткая причина, почему нет (для логов и тестов).</pre>
+<h3><code>def matches(user: dict, post: dict) -&gt; bool</code></h3>
+<p>Строка 63</p>
+<h2 id="refit.catalog.sections">refit.catalog.sections</h2>
+<p>Файл <code>refit/catalog/sections.py</code></p>
+<h3><code>def guess_subcategory(text: str, category: str) -&gt; str | None</code></h3>
+<p>Строка 37</p>
+<h3><code>def recommendation_score(item: dict, favorite: dict) -&gt; int</code></h3>
+<p>Строка 45</p>
+<h2 id="refit.catalog.sizing">refit.catalog.sizing</h2>
+<p>Файл <code>refit/catalog/sizing.py</code></p>
+<pre>Подбор размера по замерам профиля (S1-05) и отметка «подойдёт / не подойдёт» (S1-06).
+
+Как считается размер по замерам тела:
+  буква (XXS–XXXL) — по буквенному коду EN 13402-3: он задан по обхвату груди
+      (женщины: S = 82–90 см, M = 90–98; мужчины: S = 86–94, M = 94–102);
+  RU — половина обхвата груди: 88 → 44, 86 → 42–44 (между размерами — оба);
+  EU — женский RU − 6 (RU 44 = EU 38), мужской EU = RU (обе системы — полуобхват груди);
+  низ — по бёдрам и талии, пересчитанным в «эквивалентный обхват груди» по типовым
+      пропорциям EN 13402-3 (женщины: грудь 88 ↔ талия 72 ↔ бёдра 96; мужчины: талия = грудь − 12);
+  обувь — размер ноги из профиля считаем российским (RU), EU ≈ RU + 1.
+
+Пример: обхват груди 86 см → S, RU 42–44, EU 36–38; по бирке может подойти и XS или M —
+это зависит от бренда, поэтому соседний размер тоже считается «скорее подойдёт» с пояснением.</pre>
+<h3><code>def _gender(user: dict) -&gt; str</code></h3>
+<p>Строка 93</p>
+<h3><code>def equivalent_chest(value: float, kind: str, gender: str) -&gt; float</code></h3>
+<p>Строка 97</p>
+<h3><code>def letters_for_chest(chest: float, gender: str, tolerance: float=BOUNDARY_CM) -&gt; list[str]</code></h3>
+<p>Строка 101</p>
+<pre>Буквы EN 13402 для обхвата груди; у границы (± tolerance) — оба соседних размера.</pre>
+<h3><code>def ru_for_chest(chest: float) -&gt; list[int]</code></h3>
+<p>Строка 111</p>
+<pre>RU = половина обхвата груди, только чётные: 88 → [44], 86 → [42, 44], 87 → [44].</pre>
+<h3><code>def sizes_for_girth(value: float, kind: str, gender: str) -&gt; dict</code></h3>
+<p>Строка 117</p>
+<pre>{&quot;letters&quot;: core, &quot;letters_wide&quot;: с соседними размерами, &quot;ru&quot;: [...], &quot;eu&quot;: [...]} для обхвата тела.</pre>
+<h3><code>def profile_sizes(user: dict) -&gt; dict</code></h3>
+<p>Строка 129</p>
+<pre>{&quot;top&quot;: {&quot;letters&quot;, &quot;letters_wide&quot;, &quot;ru&quot;, &quot;eu&quot;} | None,
+ &quot;bottom&quot;: {... + &quot;w&quot;: [...]} | None,
+ &quot;shoes&quot;: {&quot;ru&quot;: float, &quot;eu&quot;: float} | None}
+Низ считается по бёдрам, а если указана талия — по обоим (берётся больший размер).</pre>
+<h3><code>def parse_post_size(size_label: str | None) -&gt; dict | None</code></h3>
+<p>Строка 161</p>
+<pre>«S/M», «XS-S» → {&quot;kind&quot;: &quot;letters&quot;, &quot;values&quot;: [&quot;S&quot;, &quot;M&quot;]};
+«ONE SIZE», «O/S» → {&quot;kind&quot;: &quot;onesize&quot;};  «42», «37.5» → {&quot;kind&quot;: &quot;number&quot;, &quot;value&quot;: 42.0}.</pre>
+<h3><code>def _label_verdict(user: dict | None, size_label: str | None, category: str | None) -&gt; str</code></h3>
+<p>Строка 189</p>
+<pre>Отметка по размеру с бирки («S/M», «44», «42 EU»).</pre>
+<h3><code>def _parse_measurements(m) -&gt; dict</code></h3>
+<p>Строка 258</p>
+<h3><code>def user_waist(user: dict) -&gt; tuple[float | None, bool]</code></h3>
+<p>Строка 274</p>
+<pre>Обхват талии пользователя: из профиля или оценка по бёдрам. Возвращает (см, это_оценка).</pre>
+<h3><code>def _letters_for_body(body: float, gender: str, kind: str) -&gt; list[str]</code></h3>
+<p>Строка 286</p>
+<h3><code>def estimate_size_from_measurements(m, category: str | None, gender: str=&#x27;female&#x27;) -&gt; list[str]</code></h3>
+<p>Строка 290</p>
+<pre>Примерный буквенный размер вещи по её замерам: ширина 48 (обхват 96) → S/M.</pre>
+<h3><code>def _measure_assessment(user: dict, m: dict, category: str) -&gt; dict | None</code></h3>
+<p>Строка 307</p>
+<pre>Отметка по замерам изделия. None — замеров для этой категории нет, тогда смотрим бирку.
+Возвращает {&quot;verdict&quot;, &quot;notes&quot;: [пояснения]}.</pre>
+<h3><code>def fit_assessment(user: dict | None, size_label: str | None, category: str | None, measurements=None) -&gt; dict</code></h3>
+<p>Строка 402</p>
+<pre>{&quot;verdict&quot;: fits|no|unknown|no_profile, &quot;notes&quot;: [...], &quot;estimated&quot;: [&quot;S&quot;, &quot;M&quot;] | [], &quot;by&quot;: &quot;measurements&quot;|&quot;label&quot;}
+Замеры изделия точнее бирки (у винтажа бирки «плавают»), поэтому при наличии замеров решают они.</pre>
+<h3><code>def _part(category: str | None) -&gt; str</code></h3>
+<p>Строка 426</p>
+<h3><code>def fit_verdict(user: dict | None, size_label: str | None, category: str | None, measurements=None) -&gt; str</code></h3>
+<p>Строка 430</p>
+<pre>fits — скорее подойдёт, no — скорее нет, unknown — размер не указан/не понять, no_profile — нет замеров.</pre>
+<h3><code>def has_size_info(size_label: str | None, measurements=None, category: str | None=None) -&gt; bool</code></h3>
+<p>Строка 437</p>
+<pre>Есть бирка или замеры, по которым можно судить о размере (для is_structured).</pre>
+<h3><code>def _num(value: float) -&gt; str</code></h3>
+<p>Строка 447</p>
+<h3><code>def _letters_text(letters: list[str]) -&gt; str</code></h3>
+<p>Строка 451</p>
+<h3><code>def _range_text(values: list) -&gt; str</code></h3>
+<p>Строка 455</p>
+<h3><code>def _apparel_size_text(size: dict, *, include_jeans=False) -&gt; str</code></h3>
+<p>Строка 462</p>
+<h3><code>def your_size_text(user: dict | None, category: str | None) -&gt; str</code></h3>
+<p>Строка 473</p>
+<pre>«S/M (RU 44–46)» — ваш размер для категории товара.</pre>
+<h3><code>def fit_label(user: dict | None, size_label: str | None, category: str | None, measurements=None) -&gt; str</code></h3>
+<p>Строка 485</p>
+<pre>Строка для карточки товара.</pre>
+<h3><code>def profile_sizes_text(user: dict) -&gt; str</code></h3>
+<p>Строка 509</p>
+<pre>Сводка для /profile: «верх S/M (RU 44–46), низ M (RU 46, W 28–29), обувь 38».</pre>
+<h2 id="refit.stats">refit.stats</h2>
+<p>Файл <code>refit/stats.py</code></p>
+<pre>Метрики для команды /stats.
+
+Все цифры считаются запросами к базе данных: users, posts, notified, feedback, events.</pre>
+<h3><code>def set_listener_connected(connected: bool, channels: int | None=None) -&gt; bool</code></h3>
+<p>Строка 21</p>
+<pre>Возвращает True, если состояние поменялось (нужно сообщить админу).</pre>
+<h3><code>def _pct(part: int, whole: int) -&gt; str</code></h3>
+<p>Строка 32</p>
+<h3><code>def _since_clause(column: str, days: int | None) -&gt; str</code></h3>
+<p>Строка 36</p>
+<h3><code>def collect_stats(days: int | None=None) -&gt; dict</code></h3>
+<p>Строка 43</p>
+<pre>days — только за последние N дней (для пилота); None — за всё время.</pre>
+<h3><code>def _ago(ts: float | None) -&gt; str</code></h3>
+<p>Строка 149</p>
+<h3><code>def format_stats(s: dict) -&gt; str</code></h3>
+<p>Строка 155</p>
+<pre>Текст для /stats (обычный текст, без разметки).</pre>
+<h2 id="refit.storage.__init__">refit.storage.__init__</h2>
+<p>Файл <code>refit/storage/__init__.py</code></p>
+<h2 id="refit.storage.database">refit.storage.database</h2>
+<p>Файл <code>refit/storage/database.py</code></p>
+<pre>Хранилище ReFit на PostgreSQL. SQLite используется изолированными тестами.</pre>
+<h3><code>class PostgresConnection</code></h3>
+<p>Строка 26</p>
+<pre>def __init__(self, connection) (строка 27)
+
+def _query(query) (строка 31)
+
+def execute(self, query, params=()) (строка 34)
+
+def executemany(self, query, rows) (строка 37)</pre>
+<h3><code>def _target()</code></h3>
+<p>Строка 42</p>
+<h3><code>async def run(operation, /, *args, **kwargs)</code></h3>
+<p>Строка 51</p>
+<pre>Выполняет синхронную операцию хранилища в рабочем потоке.</pre>
+<h3><code>def _postgres_pool(url: str) -&gt; ConnectionPool</code></h3>
+<p>Строка 56</p>
+<h3><code>def close_pools() -&gt; None</code></h3>
+<p>Строка 72</p>
+<h3><code>def get_connection()</code></h3>
+<p>Строка 81</p>
+<h3><code>def lock_write(conn)</code></h3>
+<p>Строка 96</p>
+<pre>Сериализует связанные проверки и изменения, прежде выполнявшиеся в BEGIN IMMEDIATE.</pre>
+<h3><code>def _column_names(conn, table: str) -&gt; set[str]</code></h3>
+<p>Строка 104</p>
+<h3><code>def _create_tables(conn, ddl)</code></h3>
+<p>Строка 117</p>
+<h3><code>def _install_channel_cascade(conn)</code></h3>
+<p>Строка 130</p>
+<h3><code>def init_db()</code></h3>
+<p>Строка 176</p>
+<pre>Создаёт таблицы, если их ещё нет, и докидывает новые колонки в старую базу.</pre>
+<h3><code>def _fields_to_row(fields: dict) -&gt; dict</code></h3>
+<p>Строка 410</p>
+<h3><code>def normalize_user_brands(conn) -&gt; None</code></h3>
+<p>Строка 427</p>
+<pre>Приводит бренды в уже сохранённых профилях к каноническим именам (S1-03).</pre>
+<h3><code>def reparse_posts(conn) -&gt; None</code></h3>
+<p>Строка 442</p>
+<h3><code>def ensure_db()</code></h3>
+<p>Строка 456</p>
+<pre>Вызывает init_db один раз на процесс (и повторно, если поменяли подключение).</pre>
+<h3><code>def upsert_user_field(telegram_id: int, **fields)</code></h3>
+<p>Строка 462</p>
+<pre>Создаёт пользователя при первом обращении и обновляет переданные поля.</pre>
+<h3><code>def get_user(telegram_id: int)</code></h3>
+<p>Строка 475</p>
+<h3><code>def delete_user_data(user_id: int) -&gt; None</code></h3>
+<p>Строка 482</p>
+<pre>Удаляет анкету, активность и данные продавца в одной транзакции.</pre>
+<h3><code>def get_all_users()</code></h3>
+<p>Строка 524</p>
+<h3><code>def normalize_channel(raw: str) -&gt; str | None</code></h3>
+<p>Строка 532</p>
+<pre>«@shop», «t.me/shop», «https://t.me/shop/123» → «shop». None — не похоже на username.</pre>
+<h3><code>def seed_channels(usernames: list[str]) -&gt; None</code></h3>
+<p>Строка 544</p>
+<pre>Первый запуск: переносит список из кода в таблицу channels (только если она пустая).</pre>
+<h3><code>def add_channel(username: str, added_by: int | None=None) -&gt; bool</code></h3>
+<p>Строка 560</p>
+<pre>Добавляет канал или включает выключенный. True — канал новый или был выключен.</pre>
+<h3><code>def remove_channel(username: str) -&gt; bool</code></h3>
+<p>Строка 590</p>
+<pre>Выключает канал: его посты пропадают из каталога и рассылки. True — канал был активен.</pre>
+<h3><code>def get_channels(active_only: bool=True) -&gt; list[str]</code></h3>
+<p>Строка 601</p>
+<h3><code>def get_channels_info() -&gt; list[dict]</code></h3>
+<p>Строка 609</p>
+<pre>Каналы со статистикой постов — для /channels.</pre>
+<h3><code>def set_channel_error(username: str, error: str | None) -&gt; None</code></h3>
+<p>Строка 626</p>
+<h3><code>def save_post(channel_username, message_id, text, photo_id, link, fields: dict, posted_at=None, *, require_channel=False, source_updated_at: str | None=None)</code></h3>
+<p>Строка 633</p>
+<pre>Сохраняет пост или обновляет его, если текст изменился (магазин дописал SOLD и т.п.).
+Возвращает (post_id, is_new).</pre>
+<h3><code>def get_post(post_id: int, *, visible_only: bool=False) -&gt; dict | None</code></h3>
+<p>Строка 704</p>
+<h3><code>def post_is_available(post_id: int) -&gt; bool</code></h3>
+<p>Строка 712</p>
+<h3><code>def posts_due_for_recheck(channel: str, cutoff: str, limit: int) -&gt; list[int]</code></h3>
+<p>Строка 722</p>
+<h3><code>def get_post_status(channel_username: str, message_id: int) -&gt; str | None</code></h3>
+<p>Строка 734</p>
+<h3><code>def mark_missing_posts_deleted(channel_username: str, min_message_id: int, present_ids: list[int]) -&gt; int</code></h3>
+<p>Строка 744</p>
+<pre>Посты в диапазоне последних сообщений канала, которых там больше нет, — удалены.</pre>
+<h3><code>def mark_posts_deleted(channel_username: str, message_ids: list[int]) -&gt; int</code></h3>
+<p>Строка 761</p>
+<h3><code>def set_post_photo_path(post_id: int, photo_path: str)</code></h3>
+<p>Строка 774</p>
+<h3><code>def channel_visible(username: str) -&gt; bool</code></h3>
+<p>Строка 789</p>
+<h3><code>def get_posts(category: str | None=None, limit: int=50, brands: list[str] | None=None, categories: list[str] | None=None, *, subcategory: str | None=None, price_range: tuple[int, int] | None=None) -&gt; list[dict]</code></h3>
+<p>Строка 805</p>
+<pre>Последние товары в продаже. Фильтры: одна категория, список категорий, список брендов
+(канонические имена, как в posts.brand).</pre>
+<h3><code>def count_posts_by_brand(limit: int=30) -&gt; list[tuple[str, int]]</code></h3>
+<p>Строка 845</p>
+<pre>Бренды в каталоге с количеством товаров — для фильтра «По бренду».</pre>
+<h3><code>def count_posts_by_category(brand: str | None=None) -&gt; dict[str, int]</code></h3>
+<p>Строка 857</p>
+<h3><code>def mark_notified(user_telegram_id: int, post_id: int)</code></h3>
+<p>Строка 869</p>
+<h3><code>def count_notified_today(user_telegram_id: int) -&gt; int</code></h3>
+<p>Строка 878</p>
+<pre>Сколько уведомлений пользователь получил с начала суток (по времени сервера) — S1-11.</pre>
+<h3><code>def was_notified(user_telegram_id: int, post_id: int) -&gt; bool</code></h3>
+<p>Строка 887</p>
+<h3><code>def save_feedback(user_telegram_id: int, post_id: int, brand: str, size_label: str, verdict: str) -&gt; None</code></h3>
+<p>Строка 896</p>
+<pre>Один отзыв на пару пользователь–пост: повторное нажатие меняет отзыв (S1-10).</pre>
+<h3><code>def get_feedback(user_telegram_id: int, post_id: int) -&gt; str | None</code></h3>
+<p>Строка 914</p>
+<h3><code>def get_feedback_map(user_telegram_id: int, post_ids: list[int]) -&gt; dict[int, str]</code></h3>
+<p>Строка 924</p>
+<h3><code>def log_event(user_telegram_id: int | None, event: str, post_id: int | None=None, source: str | None=None) -&gt; None</code></h3>
+<p>Строка 938</p>
+<h3><code>def load_catalog_seen(user_telegram_id: int) -&gt; dict[str, list[int]]</code></h3>
+<p>Строка 953</p>
+<h3><code>def save_catalog_seen(user_telegram_id: int, section: str, post_ids: list[int]) -&gt; None</code></h3>
+<p>Строка 965</p>
+<h3><code>def add_favorite(user_telegram_id: int, post_id: int) -&gt; None</code></h3>
+<p>Строка 978</p>
+<h3><code>def remove_favorite(user_telegram_id: int, post_id: int) -&gt; None</code></h3>
+<p>Строка 987</p>
+<h3><code>def is_favorite(user_telegram_id: int, post_id: int) -&gt; bool</code></h3>
+<p>Строка 996</p>
+<h3><code>def get_favorite_ids(user_telegram_id: int) -&gt; set[int]</code></h3>
+<p>Строка 1006</p>
+<h3><code>def count_favorites(user_telegram_id: int) -&gt; int</code></h3>
+<p>Строка 1015</p>
+<h3><code>def get_favorites(user_telegram_id: int, limit: int=10, offset: int=0) -&gt; list[dict]</code></h3>
+<p>Строка 1025</p>
+<pre>Избранные посты (в том числе уже проданные — чтобы пользователь видел, что вещь ушла).</pre>
+<h3><code>def set_post_file_id(post_id: int, file_id: str | None) -&gt; None</code></h3>
+<p>Строка 1043</p>
+<h2 id="refit.storage.seller_schema">refit.storage.seller_schema</h2>
+<p>Файл <code>refit/storage/seller_schema.py</code></p>
+<pre>Схема заявок, диалогов продавцов и подписок.</pre>
+<h2 id="refit.storage.seller_store">refit.storage.seller_store</h2>
+<p>Файл <code>refit/storage/seller_store.py</code></p>
+<pre>Database persistence for seller moderation, support, and channel subscriptions.</pre>
+<h3><code>class SellerError(ValueError)</code></h3>
+<p>Строка 11</p>
+<h3><code>def utcnow()</code></h3>
+<p>Строка 15</p>
+<h3><code>def channel_name(text)</code></h3>
+<p>Строка 19</p>
+<h3><code>def transaction()</code></h3>
+<p>Строка 32</p>
+<h3><code>def choose_role(user_id, role)</code></h3>
+<p>Строка 39</p>
+<h3><code>def has_seller_profile(user_id)</code></h3>
+<p>Строка 54</p>
+<h3><code>def _application(conn, application_id, actor_id=None)</code></h3>
+<p>Строка 71</p>
+<h3><code>def application(application_id, actor_id=None)</code></h3>
+<p>Строка 86</p>
+<h3><code>def submit(seller_id, form)</code></h3>
+<p>Строка 92</p>
+<h3><code>def listing(view, owner=None, before=None, limit=9)</code></h3>
+<p>Строка 133</p>
+<h3><code>def admin_counts()</code></h3>
+<p>Строка 155</p>
+<h3><code>def sellers(before=None, limit=9)</code></h3>
+<p>Строка 166</p>
+<h3><code>def moderate(application_id, admin_id, status, reason=None, chat_id=None)</code></h3>
+<p>Строка 180</p>
+<h3><code>def set_dialog(application_id, is_open)</code></h3>
+<p>Строка 199</p>
+<h3><code>def save_message(application_id, sender_id, from_admin, body, kind, file_id, message_id)</code></h3>
+<p>Строка 208</p>
+<h3><code>def history(application_id, actor_id=None, before=None, limit=9)</code></h3>
+<p>Строка 222</p>
+<h3><code>def add_months(start, months)</code></h3>
+<p>Строка 234</p>
+<h3><code>def confirm_payment(application_id, admin_id, reference, amount, paid_on, months, now=None)</code></h3>
+<p>Строка 242</p>
+<h3><code>def subscriptions_due(now=None)</code></h3>
+<p>Строка 304</p>
+<h3><code>def reminder_days(subscription, now)</code></h3>
+<p>Строка 320</p>
+<h3><code>def record_reminder(subscription, days)</code></h3>
+<p>Строка 336</p>
+<h3><code>def statistics(application_id, seller_id)</code></h3>
+<p>Строка 344</p>
+<h3><code>def verify_channel_identity(username, chat_id)</code></h3>
+<p>Строка 364</p>
+<h3><code>def payments(application_id, actor_id=None, before=None, limit=9)</code></h3>
+<p>Строка 385</p>
+<h3><code>def pending_refreshes()</code></h3>
+<p>Строка 400</p>
+<h3><code>def finish_refresh(username, reference)</code></h3>
+<p>Строка 410</p>
+<h2 id="refit.telegram.__init__">refit.telegram.__init__</h2>
+<p>Файл <code>refit/telegram/__init__.py</code></p>
+<h2 id="refit.telegram.bot">refit.telegram.bot</h2>
+<p>Файл <code>refit/telegram/bot.py</code></p>
+<pre>Telegram-бот на aiogram v3: диалог регистрации профиля пользователя
+(US1.1, US1.2 из бэклога), каталог товаров из каналов и обработка кнопок
+обратной связи (US4.1).
+
+Запуск отдельно для проверки регистрации: python -m refit.telegram.bot
+Совместно со слушателем каналов — через main.py.</pre>
+<h3><code>def require_env(name: str) -&gt; str</code></h3>
+<p>Строка 79</p>
+<h3><code>def admin_ids() -&gt; set[int]</code></h3>
+<p>Строка 90</p>
+<pre>ADMIN_IDS в .env: telegram id через запятую.</pre>
+<h3><code>def is_admin(user_id: int) -&gt; bool</code></h3>
+<p>Строка 100</p>
+<h3><code>async def alert_admins(bot: Bot, text: str) -&gt; None</code></h3>
+<p>Строка 104</p>
+<pre>Сообщение всем админам (например, слушатель каналов упал). Ошибки отправки не роняют бота.</pre>
+<h3><code>async def safe_answer(callback: CallbackQuery, text: str | None=None, **kwargs) -&gt; None</code></h3>
+<p>Строка 114</p>
+<pre>Ответ на нажатие кнопки. Если сеть тормозит и нажатие дошло до бота позже 15 секунд,
+Telegram отвечает «query is too old» — раньше из-за этого падал весь обработчик
+и каталог не открывался. Теперь такая ошибка просто пропускается.</pre>
+<h3><code>def post_preview(link: str | None) -&gt; LinkPreviewOptions | None</code></h3>
+<p>Строка 130</p>
+<h3><code>class RetryOnNetworkError(BaseRequestMiddleware)</code></h3>
+<p>Строка 136</p>
+<pre>Повторяет запрос к Telegram при обрыве соединения (WinError 121/64 и т.п.).</pre>
+<pre>def __init__(self, attempts: int=3, delay: float=1.5) (строка 139)
+
+async def __call__(self, make_request, bot, method) (строка 143)</pre>
+<h3><code>class Registration(StatesGroup)</code></h3>
+<p>Строка 164</p>
+<pre>gender = State()
+
+age = State()
+
+height = State()
+
+chest = State()
+
+waist = State()
+
+hips = State()
+
+foot_size = State()
+
+categories = State()
+
+brands = State()</pre>
+<h3><code>class EditProfile(StatesGroup)</code></h3>
+<p>Строка 176</p>
+<pre>Правка одного поля профиля без повторной анкеты (S1-04).</pre>
+<pre>value = State()
+
+categories = State()</pre>
+<h3><code>def seen_list(user_id: int, section: str) -&gt; list[int]</code></h3>
+<p>Строка 191</p>
+<h3><code>def save_seen(user_id: int, section: str) -&gt; None</code></h3>
+<p>Строка 197</p>
+<h3><code>def guess_post_category(text: str) -&gt; str</code></h3>
+<p>Строка 203</p>
+<pre>Оставлено для совместимости: категория поста по тексту.</pre>
+<h3><code>def _make_item_name(text: str, brand: str) -&gt; str</code></h3>
+<p>Строка 208</p>
+<h3><code>def card_fit_line(user: dict | None, row: dict) -&gt; str | None</code></h3>
+<p>Строка 227</p>
+<pre>Отметка «подойдёт / не подойдёт» для карточки (S1-06). У аксессуаров без размера — не показываем.</pre>
+<h3><code>def build_catalog_item_from_db_row(row: dict, user: dict | None=None) -&gt; dict</code></h3>
+<p>Строка 236</p>
+<h3><code>def get_catalog_posts_from_db(category: str | None=None, limit: int=30, user: dict | None=None)</code></h3>
+<p>Строка 262</p>
+<h3><code>class CatalogPrice(StatesGroup)</code></h3>
+<p>Строка 284</p>
+<pre>range = State()</pre>
+<h3><code>class Privacy(StatesGroup)</code></h3>
+<p>Строка 288</p>
+<pre>confirm = State()</pre>
+<h3><code>def price_scope(scope: str) -&gt; tuple[str, tuple[int, int] | None]</code></h3>
+<p>Строка 295</p>
+<h3><code>def filter_flags(scope: str) -&gt; tuple[str, ...]</code></h3>
+<p>Строка 304</p>
+<h3><code>def is_filter_scope(scope: str) -&gt; bool</code></h3>
+<p>Строка 308</p>
+<h3><code>def with_price(scope: str, prices: tuple[int, int] | None) -&gt; str</code></h3>
+<p>Строка 313</p>
+<h3><code>def parse_price_range(text: str) -&gt; tuple[int, int] | None</code></h3>
+<p>Строка 317</p>
+<h3><code>def catalog_category_parts(key: str | None) -&gt; tuple[str | None, str | None]</code></h3>
+<p>Строка 329</p>
+<h3><code>def category_title(key: str) -&gt; str</code></h3>
+<p>Строка 342</p>
+<h3><code>def catalog_scope_and_category(key: str) -&gt; tuple[str, str | None]</code></h3>
+<p>Строка 347</p>
+<h3><code>def catalog_key_title(key: str) -&gt; str</code></h3>
+<p>Строка 358</p>
+<h3><code>def is_valid_catalog_key(key: str) -&gt; bool</code></h3>
+<p>Строка 374</p>
+<h3><code>def get_profile_items(user: dict | None, limit: int=200, category: str | None=None) -&gt; list[dict]</code></h3>
+<p>Строка 384</p>
+<pre>«Под мой профиль»: мои бренды и мои категории, без вещей, которые по размеру «скорее не подойдут».
+Сначала идут «скорее подойдёт», потом — без указанного размера.</pre>
+<h3><code>def get_items_for_key(user_id: int, key: str, user: dict | None=None) -&gt; list[dict]</code></h3>
+<p>Строка 416</p>
+<h3><code>def get_catalog_batch(user_id: int, category: str, count: int=CATALOG_BATCH_SIZE, user: dict | None=None)</code></h3>
+<p>Строка 456</p>
+<h3><code>def build_catalog_start_keyboard() -&gt; InlineKeyboardMarkup</code></h3>
+<p>Строка 489</p>
+<h3><code>def build_catalog_mode_keyboard() -&gt; InlineKeyboardMarkup</code></h3>
+<p>Строка 497</p>
+<h3><code>def build_general_catalog_keyboard() -&gt; InlineKeyboardMarkup</code></h3>
+<p>Строка 507</p>
+<h3><code>def filter_menu_text(scope: str) -&gt; str</code></h3>
+<p>Строка 521</p>
+<h3><code>def build_catalog_filter_keyboard(scope: str) -&gt; InlineKeyboardMarkup</code></h3>
+<p>Строка 532</p>
+<h3><code>def catalog_category_menu(scope: str) -&gt; str</code></h3>
+<p>Строка 560</p>
+<h3><code>def build_catalog_category_keyboard(scope: str=&#x27;&#x27;, user: dict | None=None) -&gt; InlineKeyboardMarkup</code></h3>
+<p>Строка 566</p>
+<h3><code>def build_catalog_subcategories(scope: str, category: str) -&gt; InlineKeyboardMarkup</code></h3>
+<p>Строка 605</p>
+<h3><code>def build_brand_filter_keyboard(limit: int=24) -&gt; InlineKeyboardMarkup</code></h3>
+<p>Строка 631</p>
+<pre>Бренды, которые сейчас есть в каталоге, по 3 в ряд, с количеством товаров.</pre>
+<h3><code>def build_catalog_more_keyboard(category: str) -&gt; InlineKeyboardMarkup</code></h3>
+<p>Строка 649</p>
+<h3><code>def build_card_caption(item: dict) -&gt; str</code></h3>
+<p>Строка 666</p>
+<h3><code>async def send_catalog_card(message: Message, item: dict, is_fav: bool | None=None, user_id: int | None=None, source: str=&#x27;catalog&#x27;, feedback: str | None=None, with_feedback: bool=False)</code></h3>
+<p>Строка 680</p>
+<pre>Карточка товара. Фото не загружаем и не ждём: сообщение уходит сразу,
+а фото поста Telegram показывает в превью ссылки.</pre>
+<h3><code>def _escape(value) -&gt; str</code></h3>
+<p>Строка 710</p>
+<h3><code>def start_catalog_session(user_id: int) -&gt; int</code></h3>
+<p>Строка 730</p>
+<h3><code>def stop_catalog(user_id: int) -&gt; None</code></h3>
+<p>Строка 735</p>
+<h3><code>def catalog_session_active(user_id: int, gen: int) -&gt; bool</code></h3>
+<p>Строка 739</p>
+<h3><code>async def stop_catalog_middleware(handler, event, data)</code></h3>
+<p>Строка 748</p>
+<h3><code>def _catalog_lock(user_id: int) -&gt; asyncio.Lock</code></h3>
+<p>Строка 757</p>
+<h3><code>async def show_catalog_batch(callback: CallbackQuery, category: str)</code></h3>
+<p>Строка 765</p>
+<h3><code>async def _show_catalog_batch(callback: CallbackQuery, category: str, user_id: int, gen: int)</code></h3>
+<p>Строка 773</p>
+<h3><code>def build_feedback_row(post_id: int, selected: str | None=None) -&gt; list[InlineKeyboardButton]</code></h3>
+<p>Строка 922</p>
+<pre>«Подошло / Мало / Велико»; выбранный вариант отмечен галочкой (S1-10).</pre>
+<h3><code>def build_item_keyboard(item: dict, is_fav: bool, source: str=&#x27;catalog&#x27;, feedback: str | None=None, with_feedback: bool=False) -&gt; InlineKeyboardMarkup</code></h3>
+<p>Строка 933</p>
+<pre>Кнопки под карточкой: избранное и «К продавцу». «К продавцу» — кнопка бота, а не прямая
+ссылка: так переход попадает в статистику (S1-14), а бот сразу присылает ссылку на пост.
+В избранном и уведомлениях добавляется строка обратной связи по посадке.</pre>
+<h3><code>async def show_favorites(message: Message, user_id: int, offset: int=0)</code></h3>
+<p>Строка 963</p>
+<h3><code>def format_categories(stored: str | None) -&gt; str</code></h3>
+<p>Строка 1034</p>
+<h3><code>def format_brands(stored: str | None) -&gt; str</code></h3>
+<p>Строка 1039</p>
+<h3><code>def _fmt_number(value, unit: str=&#x27;&#x27;) -&gt; str</code></h3>
+<p>Строка 1043</p>
+<h3><code>def _waist_text(user: dict) -&gt; str</code></h3>
+<p>Строка 1050</p>
+<h3><code>def build_profile_text(user: dict, favorites: int=0) -&gt; str</code></h3>
+<p>Строка 1059</p>
+<h3><code>def build_profile_edit_keyboard() -&gt; InlineKeyboardMarkup</code></h3>
+<p>Строка 1077</p>
+<pre>Кнопка на каждое поле профиля (S1-04).</pre>
+<h3><code>async def show_profile(message: Message, user_id: int)</code></h3>
+<p>Строка 1097</p>
+<h3><code>async def start_registration(message: Message, state: FSMContext)</code></h3>
+<p>Строка 1133</p>
+<h3><code>async def menu_catalog(message: Message, state: FSMContext)</code></h3>
+<p>Строка 1141</p>
+<h3><code>async def menu_profile(message: Message, state: FSMContext)</code></h3>
+<p>Строка 1148</p>
+<h3><code>async def menu_favorites(message: Message, state: FSMContext)</code></h3>
+<p>Строка 1155</p>
+<h3><code>async def ask_to_delete_data(message: Message, state: FSMContext)</code></h3>
+<p>Строка 1160</p>
+<h3><code>async def delete_data_command(message: Message, state: FSMContext)</code></h3>
+<p>Строка 1177</p>
+<h3><code>async def delete_data_button(callback: CallbackQuery, state: FSMContext)</code></h3>
+<p>Строка 1182</p>
+<h3><code>async def confirm_delete_data(callback: CallbackQuery, state: FSMContext)</code></h3>
+<p>Строка 1189</p>
+<h3><code>async def toggle_favorite(callback: CallbackQuery)</code></h3>
+<p>Строка 1210</p>
+<h3><code>async def favorites_page(callback: CallbackQuery)</code></h3>
+<p>Строка 1261</p>
+<h3><code>async def profile_edit(callback: CallbackQuery, state: FSMContext)</code></h3>
+<p>Строка 1271</p>
+<h3><code>async def profile_restart(callback: CallbackQuery, state: FSMContext)</code></h3>
+<p>Строка 1282</p>
+<h3><code>async def profile_show(callback: CallbackQuery, state: FSMContext)</code></h3>
+<p>Строка 1288</p>
+<h3><code>async def profile_edit_field(callback: CallbackQuery, state: FSMContext)</code></h3>
+<p>Строка 1295</p>
+<h3><code>async def profile_set_gender(callback: CallbackQuery, state: FSMContext)</code></h3>
+<p>Строка 1334</p>
+<h3><code>async def profile_save_value(message: Message, state: FSMContext)</code></h3>
+<p>Строка 1343</p>
+<h3><code>async def cmd_start(message: Message, state: FSMContext)</code></h3>
+<p>Строка 1373</p>
+<h3><code>async def buyer_home(message: Message, user_id: int, state: FSMContext)</code></h3>
+<p>Строка 1391</p>
+<h3><code>async def process_gender(callback: CallbackQuery, state: FSMContext)</code></h3>
+<p>Строка 1401</p>
+<h3><code>def parse_measure(field: str, text: str) -&gt; tuple[float | int | None, str | None]</code></h3>
+<p>Строка 1409</p>
+<pre>Число из ответа пользователя с проверкой диапазона (S1-04).
+Возвращает (значение, None) или (None, текст ошибки).</pre>
+<h3><code>async def _read_measure(message: Message, field: str)</code></h3>
+<p>Строка 1434</p>
+<h3><code>async def process_number_step(message: Message, state: FSMContext)</code></h3>
+<p>Строка 1466</p>
+<h3><code>def build_categories_keyboard(selected: list[str], parent: str | None=None) -&gt; InlineKeyboardMarkup</code></h3>
+<p>Строка 1488</p>
+<h3><code>async def process_categories(callback: CallbackQuery, state: FSMContext)</code></h3>
+<p>Строка 1520</p>
+<h3><code>async def _read_brands(message: Message) -&gt; dict | None</code></h3>
+<p>Строка 1566</p>
+<h3><code>async def process_brands(message: Message, state: FSMContext)</code></h3>
+<p>Строка 1587</p>
+<h3><code>async def open_catalog(callback: CallbackQuery, state: FSMContext)</code></h3>
+<p>Строка 1623</p>
+<h3><code>async def process_catalog_category(callback: CallbackQuery)</code></h3>
+<p>Строка 1632</p>
+<h3><code>async def process_catalog_general(callback: CallbackQuery)</code></h3>
+<p>Строка 1652</p>
+<h3><code>async def process_catalog_filters(callback: CallbackQuery, state: FSMContext)</code></h3>
+<p>Строка 1658</p>
+<h3><code>async def process_catalog_price(callback: CallbackQuery, state: FSMContext)</code></h3>
+<p>Строка 1678</p>
+<h3><code>async def save_catalog_price(message: Message, state: FSMContext)</code></h3>
+<p>Строка 1696</p>
+<h3><code>async def process_catalog_scope(callback: CallbackQuery)</code></h3>
+<p>Строка 1709</p>
+<h3><code>async def process_catalog_brands(callback: CallbackQuery)</code></h3>
+<p>Строка 1730</p>
+<h3><code>async def process_catalog_legacy(callback: CallbackQuery)</code></h3>
+<p>Строка 1739</p>
+<h3><code>async def process_feedback(callback: CallbackQuery)</code></h3>
+<p>Строка 1745</p>
+<pre>callback_data: feedback:&lt;post_id&gt;:&lt;fits|small|big&gt;. Повторное нажатие меняет отзыв (S1-10).</pre>
+<h3><code>async def process_go_to_seller(callback: CallbackQuery)</code></h3>
+<p>Строка 1795</p>
+<pre>«🛒 К продавцу»: считаем переход (S1-14) и присылаем ссылку на пост продавца.</pre>
+<h3><code>def user_notify_limit(user: dict) -&gt; int</code></h3>
+<p>Строка 1829</p>
+<pre>Сколько уведомлений в сутки можно прислать; 0 — без ограничения.</pre>
+<h3><code>def notify_status_text(user: dict) -&gt; str</code></h3>
+<p>Строка 1835</p>
+<h3><code>def can_notify(user: dict) -&gt; bool</code></h3>
+<p>Строка 1842</p>
+<pre>Включены ли уведомления и не исчерпан ли дневной лимит.</pre>
+<h3><code>def build_notify_keyboard(user: dict) -&gt; InlineKeyboardMarkup</code></h3>
+<p>Строка 1850</p>
+<h3><code>def build_notify_text(user: dict) -&gt; str</code></h3>
+<p>Строка 1867</p>
+<h3><code>async def cmd_notify(message: Message, state: FSMContext)</code></h3>
+<p>Строка 1877</p>
+<h3><code>async def process_notify(callback: CallbackQuery)</code></h3>
+<p>Строка 1887</p>
+<h3><code>def format_channels_list() -&gt; str</code></h3>
+<p>Строка 1918</p>
+<h3><code>async def cmd_channels(message: Message)</code></h3>
+<p>Строка 1932</p>
+<h3><code>async def cmd_addchannel(message: Message)</code></h3>
+<p>Строка 1940</p>
+<h3><code>async def cmd_delchannel(message: Message)</code></h3>
+<p>Строка 1961</p>
+<h3><code>async def cmd_stats(message: Message)</code></h3>
+<p>Строка 1980</p>
+<h3><code>async def fallback_message(message: Message)</code></h3>
+<p>Строка 1988</p>
+<h3><code>async def fallback_callback(callback: CallbackQuery)</code></h3>
+<p>Строка 2000</p>
+<h3><code>def build_notification_keyboard(post_id: int, link: str | None=None) -&gt; InlineKeyboardMarkup</code></h3>
+<p>Строка 2005</p>
+<pre>Кнопки под уведомлением: избранное, «К продавцу» и обратная связь по посадке.</pre>
+<h3><code>def normalize_proxy_url(raw: str | None, source: str=&#x27;PROXY_URL&#x27;) -&gt; str | None</code></h3>
+<p>Строка 2016</p>
+<pre>Приводит адрес прокси к виду схема://хост:порт. «127.0.0.1:10809» без схемы
+считаем HTTP-прокси. Если хост или порт не разобрать — прокси не используем
+(иначе Telethon падал с «http://None:None»), а в лог пишем, откуда взялся адрес.</pre>
+<h3><code>def get_proxy_url() -&gt; str | None</code></h3>
+<p>Строка 2045</p>
+<pre>Первая заданная переменная из PROXY_ENV_VARS (.env или переменные Windows).</pre>
+<h3><code>def build_bot_session() -&gt; AiohttpSession</code></h3>
+<p>Строка 2063</p>
+<h3><code>def create_bot() -&gt; Bot</code></h3>
+<p>Строка 2085</p>
+<h3><code>async def on_error(event: ErrorEvent)</code></h3>
+<p>Строка 2091</p>
+<h3><code>def create_dispatcher() -&gt; Dispatcher</code></h3>
+<p>Строка 2102</p>
+<h3><code>async def run_bot_polling(bot: Bot | None=None)</code></h3>
+<p>Строка 2117</p>
+<h2 id="refit.telegram.fsm_storage">refit.telegram.fsm_storage</h2>
+<p>Файл <code>refit/telegram/fsm_storage.py</code></p>
+<pre>Хранилище состояний aiogram в базе данных.
+
+С MemoryStorage анкета и правка профиля терялись при каждом перезапуске бота:
+пользователь отвечал на вопрос «Обхват бёдер?», а бот уже не помнил, что идёт анкета.
+Теперь состояние и собранные ответы лежат в таблице fsm_state общей базы.</pre>
+<h3><code>def _key(key: StorageKey) -&gt; str</code></h3>
+<p>Строка 18</p>
+<h3><code>def _write(query, parameters)</code></h3>
+<p>Строка 32</p>
+<h3><code>def _get_row(key: str)</code></h3>
+<p>Строка 38</p>
+<h3><code>def _update_data(key: str, changes: dict[str, Any]) -&gt; dict[str, Any]</code></h3>
+<p>Строка 44</p>
+<h3><code>class DatabaseStorage(BaseStorage)</code></h3>
+<p>Строка 61</p>
+<pre>async def set_state(self, key: StorageKey, state: StateType=None) -&gt; None (строка 62)
+
+async def get_state(self, key: StorageKey) -&gt; str | None (строка 71)
+
+async def set_data(self, key: StorageKey, data: dict[str, Any]) -&gt; None (строка 75)
+
+async def get_data(self, key: StorageKey) -&gt; dict[str, Any] (строка 83)
+
+async def update_data(self, key: StorageKey, data: dict[str, Any]) -&gt; dict[str, Any] (строка 87)
+
+async def close(self) -&gt; None (строка 90)</pre>
+<h2 id="refit.telegram.listener">refit.telegram.listener</h2>
+<p>Файл <code>refit/telegram/listener.py</code></p>
+<pre>Слушатель Telegram-каналов через Telethon (US2.1, US2.2, US2.3, US3.1).
+
+Читает каналы под вашим личным аккаунтом (без необходимости быть админом канала),
+извлекает бренд/размер/цену/категорию из текста, сохраняет посты в базу (из неё
+строится каталог бота) и рассылает уведомления пользователям, чей профиль
+совпадает по бренду.
+
+При старте подгружаются последние HISTORY_LIMIT постов каждого канала — иначе
+каталог был бы пустым, пока в каналах не выйдут новые посты.
+
+Первый запуск запросит номер телефона и код подтверждения — дальше сессия
+сохраняется в файле refit_session.session, повторный вход не требуется.</pre>
+<h3><code>def get_proxy_url() -&gt; str | None</code></h3>
+<p>Строка 85</p>
+<h3><code>def build_telethon_proxy()</code></h3>
+<p>Строка 93</p>
+<pre>Прокси в формате, который понимает Telethon (dict).</pre>
+<h3><code>def normalize_mtproxy_secret(secret: str) -&gt; str | None</code></h3>
+<p>Строка 118</p>
+<pre>Секрет MTProto-прокси в hex, как его ждёт Telethon. Принимает hex и base64
+(«EERighJJvXrFGRMCIMJdCQ»). Telethon понимает только обычные секреты (16 байт)
+и dd-секреты; ee-секреты (маскировка под TLS, «...google.com») не поддерживает.</pre>
+<h3><code>def looks_like_mtproxy(raw: str | None) -&gt; bool</code></h3>
+<p>Строка 151</p>
+<pre>«host:port:secret» или ссылка t.me/proxy — это MTProto, а не HTTP/SOCKS.</pre>
+<h3><code>def _split_mtproxy(raw: str) -&gt; tuple[str, int, str]</code></h3>
+<p>Строка 159</p>
+<h3><code>def parse_mtproxy()</code></h3>
+<p>Строка 169</p>
+<pre>MTProto-прокси для чтения каналов: MTPROXY=host:port:secret или ссылка t.me/proxy?server=...
+Можно перечислить несколько через «;» — возьмётся первый, который поддерживает Telethon.
+Если MTPROXY пуст, а в PROXY_URL записан MTProto-прокси, берётся он.</pre>
+<h3><code>def create_client() -&gt; TelegramClient</code></h3>
+<p>Строка 205</p>
+<h3><code>async def _safe_disconnect(client: TelegramClient) -&gt; None</code></h3>
+<p>Строка 251</p>
+<h3><code>async def start_client(client: TelegramClient, connect_timeout: float=45, allow_login: bool=True) -&gt; TelegramClient</code></h3>
+<p>Строка 257</p>
+<pre>Подключение и авторизация Telethon. Вызывается ДО запуска бота: при первом входе
+Telethon спрашивает телефон и код через input(), а это блокирует весь event loop.
+allow_login=False — для фоновых повторов: если входа нет, не спрашивать код.</pre>
+<h3><code>async def store_message(client: TelegramClient, msg: TgMessage, channel: str) -&gt; tuple[int | None, dict, bool]</code></h3>
+<p>Строка 300</p>
+<pre>Сохраняет пост в базу или обновляет его, если текст поменялся (например, дописали SOLD).
+Возвращает (post_id, извлечённые поля, is_new).</pre>
+<h3><code>def is_product_post(msg: TgMessage) -&gt; bool</code></h3>
+<p>Строка 328</p>
+<h3><code>async def sync_channel(client: TelegramClient, username: str, entity) -&gt; tuple[int, int, int]</code></h3>
+<p>Строка 334</p>
+<pre>Читает последние HISTORY_LIMIT постов канала: добавляет новые, обновляет изменённые
+(например, с пометкой SOLD) и помечает удалёнными те, которых в канале больше нет.
+Возвращает (новых, стало_продано, удалено).</pre>
+<h3><code>async def load_history(client: TelegramClient, channels: dict[str, object])</code></h3>
+<p>Строка 358</p>
+<pre>Подгружает/обновляет последние посты каналов (при старте и потом периодически).</pre>
+<h3><code>async def periodic_sync(client: TelegramClient, channels: dict[str, object])</code></h3>
+<p>Строка 379</p>
+<h3><code>async def recheck_old_posts(client: TelegramClient, channels: dict[str, object]) -&gt; None</code></h3>
+<p>Строка 391</p>
+<h3><code>async def periodic_recheck(client: TelegramClient, channels: dict[str, object]) -&gt; None</code></h3>
+<p>Строка 422</p>
+<h3><code>async def notify_matching_users(bot: Bot, post_id: int, channel_username: str, message_id: int, text: str, fields: dict)</code></h3>
+<p>Строка 435</p>
+<pre>Мэтчинг (S1-07): бренд + категория + размер по замерам. Неструктурированные посты
+(без бренда или размера) в автомэтчинге не участвуют (S1-09) — см. matching.py.
+Уведомление не уходит, если пользователь выключил их или исчерпал дневной лимит (S1-11).
+Фото не загружаем: сообщение уходит сразу, фото поста Telegram показывает в превью ссылки.</pre>
+<h3><code>async def resolve_channels(client: TelegramClient, usernames: list[str]) -&gt; tuple[dict[str, object], dict[str, str]]</code></h3>
+<p>Строка 495</p>
+<pre>Находит каналы по username. Возвращает (найденные, {username: ошибка}).</pre>
+<h3><code>def _same(a: str, b: str) -&gt; bool</code></h3>
+<p>Строка 520</p>
+<h3><code>def _peer_ids(entity) -&gt; set[int]</code></h3>
+<p>Строка 524</p>
+<pre>id канала в обоих форматах: 123456 и -100123456 (так приходит event.chat_id).</pre>
+<h3><code>async def reload_channels(client: TelegramClient, bot: Bot, channels: dict, entity_ids: dict, once: bool=False)</code></h3>
+<p>Строка 532</p>
+<pre>Сверяет слушаемые каналы с таблицей channels (S1-12): новые от админа подхватываются
+без перезапуска (и сразу загружается их история), выключенные перестают слушаться.</pre>
+<h3><code>async def connection_watchdog(client: TelegramClient, bot: Bot, check_sec: int=15)</code></h3>
+<p>Строка 594</p>
+<pre>Следит за связью Telethon (S1-13): если слушатель не на связи дольше LISTENER_ALERT_SEC,
+админы получают сообщение; когда связь вернулась — ещё одно.</pre>
+<h3><code>async def run_listener(client: TelegramClient | None=None, bot: Bot | None=None)</code></h3>
+<p>Строка 621</p>
+<h2 id="refit.telegram.seller">refit.telegram.seller</h2>
+<p>Файл <code>refit/telegram/seller.py</code></p>
+<pre>Telegram registration and cabinet, moderation, and support conversations.</pre>
+<h3><code>class SellerFlow(StatesGroup)</code></h3>
+<p>Строка 49</p>
+<pre>role = State()
+
+form = State()
+
+consent = State()
+
+dialog = State()
+
+reason = State()
+
+payment = State()
+
+confirm = State()</pre>
+<h3><code>def keyboard(*buttons)</code></h3>
+<p>Строка 59</p>
+<h3><code>def is_content(message: Message) -&gt; bool</code></h3>
+<p>Строка 67</p>
+<h3><code>async def role_menu(message, state)</code></h3>
+<p>Строка 71</p>
+<h3><code>async def seller_home(message)</code></h3>
+<p>Строка 82</p>
+<h3><code>async def deliver(bot, user_id, text, markup=None, *, kind=&#x27;text&#x27;, file_id=None)</code></h3>
+<p>Строка 94</p>
+<h3><code>def create_router()</code></h3>
+<p>Строка 108</p>
+<h2 id="refit.telegram.subscriptions">refit.telegram.subscriptions</h2>
+<p>Файл <code>refit/telegram/subscriptions.py</code></p>
+<pre>Expiry checks and seller reminders, run by the bot even when Telethon is offline.</pre>
+<h3><code>async def check_subscriptions(bot)</code></h3>
+<p>Строка 13</p>
+<h3><code>async def monitor_subscriptions(bot)</code></h3>
+<p>Строка 33</p>
+</body>
+</html>
